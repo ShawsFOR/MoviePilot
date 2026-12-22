@@ -61,6 +61,7 @@ class SiteSignIn(_PluginBase):
 
     _ALL_SITES = "all"
     _HISTORY_DAYS = 14
+    _DEFAULT_SOURCE_PLUGIN = "AutoSignIn"  # 上游 autosignin 的类名（数据所属 plugin_id）
 
     _scheduler: Optional[BackgroundScheduler] = None
     _site_schema: list = []
@@ -100,6 +101,18 @@ class SiteSignIn(_PluginBase):
                                 [site_id for site_id in all_sites if site_id in self._sign_sites])
             self._login_sites = ([self._ALL_SITES] if self._ALL_SITES in self._login_sites else
                                  [site_id for site_id in all_sites if site_id in self._login_sites])
+
+            # 一次性历史数据迁移：从原签到插件复制历史到本插件，完成后清空标记。
+            migrate_from = str(config.get("migrate_from") or "").strip()
+            if migrate_from:
+                try:
+                    moved = self.__migrate_history(migrate_from)
+                    logger.info(f"从原插件 {migrate_from} 迁移历史数据完成：{moved} 条")
+                    self.post_message(title="站点签到优化：历史数据迁移完成",
+                                      text=f"从 {migrate_from} 迁移签到/登录历史 {moved} 条。")
+                except Exception as e:
+                    logger.error(f"从原插件 {migrate_from} 迁移历史数据失败：{str(e)}")
+                    traceback.print_exc()
             self.__update_config()
 
         if self._enabled or self._onlyonce:
@@ -136,7 +149,34 @@ class SiteSignIn(_PluginBase):
             "login_sites": self._login_sites,
             "retry_keyword": self._retry_keyword,
             "clean": self._clean,
+            "migrate_from": "",
         })
+
+    def __migrate_history(self, source_plugin: str) -> int:
+        """从原签到插件复制历史数据到本插件；只补缺失项，不覆盖已有数据。"""
+        source_plugin = str(source_plugin or "").strip()
+        if not source_plugin or source_plugin == self.__class__.__name__:
+            return 0
+        source_data = self.get_data(plugin_id=source_plugin) or []
+        day_pattern = re.compile(r"^\d{1,2}月\d{1,2}日$")
+        summary_pattern = re.compile(r"^(?:签到|登录)-\d{4}-\d{2}-\d{2}$")
+        migrated = 0
+        for row in source_data:
+            key = getattr(row, "key", None)
+            if not key:
+                continue
+            key = str(key)
+            if not (day_pattern.match(key) or summary_pattern.match(key)):
+                continue
+            # 已有数据不覆盖（含空列表以外的任何值）
+            if self.get_data(key=key) is not None:
+                continue
+            value = getattr(row, "value", None)
+            if value is None:
+                continue
+            self.save_data(key=key, value=value)
+            migrated += 1
+        return migrated
 
     def stop_service(self):
         if self._scheduler:
@@ -250,6 +290,17 @@ class SiteSignIn(_PluginBase):
                         'component': 'VRow',
                         'content': [{
                             'component': 'VCol', 'content': [{
+                                'component': 'VTextField', 'props': {
+                                    'model': 'migrate_from',
+                                    'label': '从原插件迁移历史数据',
+                                    'placeholder': self._DEFAULT_SOURCE_PLUGIN,
+                                    'hint': '填入原签到插件ID（一般为 AutoSignIn），保存配置后把它的签到/登录历史复制过来；只补本插件缺失的记录，不覆盖新数据。迁移一次后自动清空。',
+                                    'persistent-hint': True}}]}],
+                    },
+                    {
+                        'component': 'VRow',
+                        'content': [{
+                            'component': 'VCol', 'content': [{
                                 'component': 'VSelect', 'props': {
                                     'chips': True, 'multiple': True, 'model': 'sign_sites',
                                     'label': '签到站点', 'items': site_options,
@@ -298,6 +349,7 @@ class SiteSignIn(_PluginBase):
             "sign_sites": [],
             "login_sites": [self._ALL_SITES],
             "retry_keyword": "",
+            "migrate_from": "",
         }
 
     # ------------------------------------------------------------------ 站点解析
