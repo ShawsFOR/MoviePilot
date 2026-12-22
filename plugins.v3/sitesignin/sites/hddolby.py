@@ -1,0 +1,248 @@
+# -*- coding: utf-8 -*-
+"""
+高清杜比（UHDDolby / www.uhddolby.com）签到处理器。
+
+与上游 autosignin 的差异（本插件存在的核心原因）：
+- 上游把该站当作「API 站点」，只用 RSSKEY 做连接检测，结果永远是
+  「登录成功，签到未确认」。而该站真正的签到必须靠 Cookie 访问 attendance.php；
+  API Key（RSSKEY）仅用于搜索/下载/用户信息，不能签到。
+- 站点已换域 www.uhddolby.com，旧域 hddolby.com 仍可能留在站点配置里，
+  签到入口一律按站点配置的地址推导，兼容新旧域名。
+- 站点对新网络首次使用的 Cookie 可能要求两步验证，此时签到会失败，必须给出明确提示，
+  不能误报为签到成功或简单的 Cookie 失效。
+- 不把「HTTP 200 / 页面含登录导航 / 历史日历里的已签到」当作当天签到完成，
+  只在可见页面命中明确的完成文案时确认成功。
+"""
+
+import re
+import time
+from typing import Optional, Tuple
+
+import chardet
+import requests
+from ruamel.yaml import CommentedMap
+
+from app.adapters.network.browser import PlaywrightHelper
+from app.plugins.sitesignin.result import (has_login_evidence, has_login_form,
+                                           has_signin_evidence, is_challenge_page)
+from app.plugins.sitesignin.sites import _ISiteSigninHandler, match_site_domain
+from app.sdk.config import settings
+from app.sdk.logging import logger
+from app.sdk.network import RequestUtils
+
+
+class HDDolby(_ISiteSigninHandler):
+    """高清杜比：Cookie 签到 attendance.php，API Key 不参与签到判定。"""
+
+    site_url = "www.uhddolby.com"
+    # 签到走 attendance.php，失败后回退首页确认登录，二者是不同入口，允许回退。
+    signin_is_login = False
+    # 签到页的明确完成文案优先于发言区里「签到失败」字样的公告原文。
+    positive_evidence_wins = True
+
+    _signin_path = "attendance.php"
+    _min_timeout = 60
+    _read_attempts = 2
+    _retry_pause = 2
+
+    # 明确的当天完成文案（NexusPHP 衍生站点常见写法）
+    _success_texts = (
+        "签到成功", "此次签到您获得", "本次签到您获得", "签到已得",
+        "今日已签到", "今天已签到", "您今天已经签到", "你今天已经签到",
+        "您今日已经签到", "你今日已经签到", "已经签到", "已签到", "已经打卡",
+    )
+    # 「今日已签到」的重复提交回执，等同完成
+    _repeat_texts = (
+        "请不要重复签到", "请勿重复签到", "今天已经签到过", "今日已经签到过",
+        "已经签到过了", "今天已签到过", "今日已签到过",
+    )
+    # 两步验证提示（firlab 记录：新网络首次使用 Cookie 会要求两步验证）
+    _twostep_hints = ("两步验证", "两步认证", "二次验证", "双重验证", "two-step", "two factor", "2fa")
+
+    _last_error = None
+
+    @classmethod
+    def match(cls, url: str) -> bool:
+        """匹配新旧域名：hddolby.com 与 uhddolby.com（含 www 与子域）。"""
+        return match_site_domain(url, "hddolby.com", "uhddolby.com")
+
+    def signin(self, site_info: CommentedMap) -> Tuple[bool, str]:
+        """用站点 Cookie 访问 attendance.php，只在明确完成文案出现时确认签到。"""
+        self._last_error = None
+        cookie = str(site_info.get("cookie") or "").strip()
+        if not cookie:
+            # 关键：API Key / RSSKEY 不能签到，不能让连接检测冒充签到成功。
+            return False, ("签到失败，高清杜比签到需要站点 Cookie"
+                           "（API Key / RSSKEY 仅用于搜索下载，不能签到），请在站点管理中填写 Cookie")
+
+        base = str(site_info.get("url") or "").strip().rstrip("/")
+        if not base:
+            return False, "签到失败，未配置站点地址"
+        url = f"{base}/{self._signin_path}"
+
+        page, status, fatal = self._fetch(url, site_info)
+        if fatal:
+            return False, fatal
+        if status is not None and status != 200:
+            return False, self._http_failure(status)
+
+        if not page:
+            return False, "签到失败，签到页返回空页面"
+        if is_challenge_page(page):
+            return False, "签到失败，站点被 Cloudflare 等防护拦截，请开启浏览器仿真"
+        if self._has_two_step(page):
+            return False, "签到失败，站点要求两步验证，请先在网页完成两步验证后更新 Cookie"
+        if has_login_form(page):
+            return False, "签到失败，Cookie 已失效，请重新登录后更新 Cookie"
+
+        verified, message = self._verify(page, site_info)
+        if verified:
+            return True, message
+
+        # 提交后未确认：attendance.php 为幂等 GET，回读一次再判定，避免异步跳转漏判。
+        retry_page, retry_status, retry_fatal = self._fetch(url, site_info)
+        if not retry_fatal and retry_status == 200 and retry_page:
+            verified, message = self._verify(retry_page, site_info)
+            if verified:
+                return True, message
+            if has_login_evidence(retry_page):
+                return False, "签到失败，已确认登录但签到页未返回明确的签到结果"
+
+        # 未确认登录时，框架会回退首页/API 确认登录，记为「登录成功，签到未确认」。
+        return False, f"签到失败，签到页未返回明确的签到结果{self._reason_suffix()}"
+
+    def login(self, site_info: CommentedMap) -> Tuple[bool, str]:
+        """签到任务已用同一 Cookie 访问站点；单独的登录任务回退首页确认。"""
+        cookie = str(site_info.get("cookie") or "").strip()
+        if not cookie:
+            # 没有 Cookie 时交给框架的 API 连接检测（RSSKEY）确认登录。
+            return False, "模拟登录失败，未配置站点 Cookie"
+        return self._login_base(site_info)
+
+    # ------------------------------------------------------------------ 请求
+
+    def _fetch(self, url: str, site_info: CommentedMap) -> Tuple[str, Optional[int], Optional[str]]:
+        """读取签到页：返回 (页面, HTTP 状态, 致命错误)。网络异常时重试一次。"""
+        ua = str(site_info.get("ua") or "").strip()
+        render = bool(site_info.get("render"))
+        proxies = settings.PROXY if site_info.get("proxy") else None
+        proxy_server = settings.PROXY_SERVER if site_info.get("proxy") else None
+        timeout = self._timeout(site_info)
+
+        for attempt in range(1, self._read_attempts + 1):
+            response = None
+            try:
+                if render:
+                    page = PlaywrightHelper().get_page_source(
+                        url=url, cookies=site_info.get("cookie"), ua=ua,
+                        proxies=proxy_server, timeout=timeout,
+                    ) or ""
+                    return page, 200 if page else None, None
+                response = RequestUtils(cookies=site_info.get("cookie"), ua=ua,
+                                        proxies=proxies, timeout=timeout).get_res(url=url)
+                if response is None:
+                    raise RuntimeError("无法访问签到页")
+                return self._decode(response), response.status_code, None
+            except Exception as err:
+                self._last_error = err
+                logger.error(f"高清杜比签到请求异常（第 {attempt}/{self._read_attempts} 次）：{url} {str(err)}")
+                if attempt < self._read_attempts:
+                    time.sleep(self._retry_pause)
+            finally:
+                if response is not None:
+                    try:
+                        response.close()
+                    except Exception:
+                        pass
+        return "", None, f"签到失败，{self._reason('无法访问签到页')}"
+
+    @staticmethod
+    def _decode(response) -> str:
+        """按响应字节检测编码，避免中文站点乱码导致文案匹配失败。"""
+        raw = getattr(response, "content", None)
+        if not raw:
+            return getattr(response, "text", "") or ""
+        try:
+            encoding = (chardet.detect(raw) or {}).get("encoding") or "utf-8"
+            return raw.decode(encoding, errors="replace")
+        except Exception:
+            return getattr(response, "text", "") or ""
+
+    @classmethod
+    def _timeout(cls, site_info: CommentedMap) -> int:
+        try:
+            configured = int(site_info.get("timeout") or 0)
+        except (TypeError, ValueError):
+            configured = 0
+        return max(configured, cls._min_timeout)
+
+    # ------------------------------------------------------------------ 判定
+
+    def _verify(self, page: str, site_info: CommentedMap) -> Tuple[bool, str]:
+        """只接受可见页面里的明确完成文案；重复提交回执等同今日已签到。"""
+        if has_signin_evidence(page):
+            return True, "签到成功"
+        if self.sign_in_result(page, self._success_texts):
+            return True, "签到成功"
+        if self.sign_in_result(page, self._repeat_texts):
+            return True, "今日已签到"
+        return False, ""
+
+    def _has_two_step(self, page: str) -> bool:
+        """识别两步验证/二次验证拦截页：需同时出现验证字样与可提交的验证入口。"""
+        lowered = page.lower()
+        if not any(hint in lowered for hint in self._twostep_hints):
+            return False
+        # 必须有输入或提交控件才算拦截页，避免正文里提到「两步验证」的说明误伤。
+        return bool(re.search(
+            r"<input[^>]*(?:type\s*=\s*[\"']?(?:text|number|password)|name\s*=\s*[\"']?(?:code|otp|verify))",
+            lowered,
+        )) or bool(re.search(r"<button[^>]*>|type\s*=\s*[\"']?submit", lowered))
+
+    @staticmethod
+    def _http_failure(status: int) -> str:
+        if status == 401:
+            return "签到失败，站点访问被拒绝（HTTP 401），请检查 Cookie"
+        if status == 403:
+            return "签到失败，站点访问被拒绝（HTTP 403），可能是防护或两步验证拦截"
+        if status == 429:
+            return "签到失败，站点访问频率受限（HTTP 429）"
+        if status >= 500:
+            return f"签到失败，站点服务异常（HTTP {status}）"
+        return f"签到失败，签到页状态码：{status}"
+
+    def _reason(self, default: str) -> str:
+        error = self._last_error
+        if isinstance(error, requests.exceptions.Timeout):
+            return "请求超时"
+        if isinstance(error, requests.exceptions.RequestException):
+            return "网络连接失败"
+        return default
+
+    def _reason_suffix(self) -> str:
+        error = self._last_error
+        if isinstance(error, requests.exceptions.Timeout):
+            return "（请求超时）"
+        if isinstance(error, requests.exceptions.RequestException):
+            return "（网络连接失败）"
+        return ""
+
+    def _login_base(self, site_info: CommentedMap) -> Tuple[bool, str]:
+        """用 Cookie 访问首页确认登录状态（签到页以外的最小验证）。"""
+        base = str(site_info.get("url") or "").strip().rstrip("/")
+        if not base:
+            return False, "模拟登录失败，未配置站点地址"
+        page, status, fatal = self._fetch(base, site_info)
+        if fatal:
+            return False, fatal.replace("签到失败", "模拟登录失败", 1)
+        if status is not None and status != 200:
+            return False, self._http_failure(status).replace("签到失败", "模拟登录失败", 1)
+        if not page:
+            return False, "模拟登录失败，站点返回空页面"
+        if is_challenge_page(page):
+            return False, "模拟登录失败，站点被 Cloudflare 等防护拦截，请开启浏览器仿真"
+        if has_login_form(page):
+            return False, "模拟登录失败，Cookie 已失效，请重新登录后更新 Cookie"
+        if has_login_evidence(page):
+            return True, "模拟登录成功"
+        return False, "模拟登录失败，未识别到登录状态"
