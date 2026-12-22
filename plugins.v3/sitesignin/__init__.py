@@ -757,81 +757,923 @@ class SiteSignIn(_PluginBase):
             traceback.print_exc()
             return False, f"模拟登录失败：{str(e)}！"
 
-    # ------------------------------------------------------------------ 详情页
+    # ------------------------------------------------------------------ 详情页（移植自上游 autosignin）
+
+    def _resolve_site_ids(self, selected: list) -> list:
+        """为详情页展开全选标记，包含内置站点和已启用的自定义站点。"""
+        if self._ALL_SITES in selected:
+            return [site.id for site in SiteOper().list_order_by_pri()] + [
+                site.get("id") for site in self.__custom_sites()
+            ]
+        return selected
+
+    def __custom_sites(self) -> List[Any]:
+        """读取自定义站点（本插件沿用 get_configured_sites）。"""
+        try:
+            return self.get_configured_sites() or []
+        except Exception:
+            return []
 
     def get_page(self) -> List[dict]:
-        """简洁的历史状态表：按站点列出最近 7 天的签到与登录结果。"""
-        try:
-            days = 7
-            today = datetime.today().date()
-            labels = [(today - timedelta(days=offset)) for offset in range(days - 1, -1, -1)]
-            # 历史明细的 key 与 __do 写入保持一致（M月D日，无前导零）。
-            day_keys = [f"{d.month}月{d.day}日" for d in labels]
+        """
+        拼装插件详情页面，需要返回页面配置，同时附带数据
+        """
+        # 历史读取与执行时的过期清理使用同一窗口。
+        today = datetime.now().date()
+        date_list = [today - timedelta(days=i) for i in range(self._HISTORY_DAYS)]
 
-            # 按日期 key 逐日取明细（与 __do 写入方式一致）
-            site_names = {}
-            sign_map = {}
-            login_map = {}
-            for d in labels:
-                key = f"{d.month}月{d.day}日"
-                day_data = self.get_data(key)
-                if not isinstance(day_data, list):
-                    continue
-                for row in day_data:
-                    if not isinstance(row, dict):
+        # 获取所有数据，包括签到和登录历史
+        all_data = {
+            "signin": [],  # 签到数据
+            "login": []  # 登录数据
+        }
+        sites_info = self._build_sites_info()
+
+        # 获取常规日期格式数据
+        for day in date_list:
+            day_str = f"{day.month}月{day.day}日"
+            day_formatted = day.strftime('%Y-%m-%d')
+
+            # 获取"月日"格式数据
+            day_data = self.get_data(day_str)
+            if day_data:
+                # 添加日期信息到每条记录
+                if isinstance(day_data, list):
+                    for record in day_data:
+                        if isinstance(record, dict):
+                            record["date"] = day_str
+                            record["day_obj"] = day
+                            if record.get("site_id") is not None:
+                                record["site"] = self._get_site_display_name(record["site_id"], sites_info) or record.get("site")
+                            if not record.get("type") and "登录" not in record.get("status", ""):
+                                if self._status_meta(record.get("status"))["level"] == "success":
+                                    record["status"] += "（历史结果未确认）"
+                            # 区分签到和登录数据
+                            if record.get("type") == "登录" or (
+                                    not record.get("type") and "登录" in record.get("status", "")):
+                                all_data["login"].append(record)
+                            else:
+                                all_data["signin"].append(record)
+                                if record.get("logged_in"):
+                                    all_data["login"].append({**record, "status": "登录成功", "type": "登录", "success": True})
+
+            # 获取"签到-yyyy-mm-dd"和"登录-yyyy-mm-dd"格式数据
+            signin_history = self.get_data(key="签到-" + day_formatted)
+            if signin_history and isinstance(signin_history, dict):
+                # do 记录的是执行过的站点；results 才保存实际结果。
+                done_sites = signin_history.get("do", [])
+                retry_sites = signin_history.get("retry", [])
+
+                # 优先显示真实结果，不把执行记录视为签到凭据。
+                for site_id in done_sites:
+                    site_name = self._get_site_display_name(site_id=site_id, sites_info=sites_info)
+                    if not site_name:
                         continue
-                    sid = str(row.get("site_id"))
-                    name = row.get("site") or sid
-                    if not sid:
+
+                    result = (signin_history.get("results") or {}).get(str(site_id))
+                    if result:
+                        status_text = result.get("message") or "签到结果未确认"
+                        if not result.get("success") and not result.get("logged_in") and self._status_meta(status_text)["level"] == "success":
+                            status_text = f"签到失败：{status_text}"
+                        if result.get("success") and "登录成功" in status_text:
+                            status_text += "（未执行签到）"
+                        if result.get("logged_in"):
+                            all_data["login"].append({
+                                "site": site_name,
+                                "status": "登录成功",
+                                "date": day_str,
+                                "day_obj": day,
+                                "site_id": site_id,
+                            })
+                    elif any(record.get("site") == site_name and record.get("date") == day_str
+                             for record in all_data["signin"]):
+                        # 旧 do 只代表执行过，不能覆盖原始明细中的失败结果。
                         continue
-                    site_names[sid] = name
-                    target = sign_map if row.get("type") == "签到" else login_map if row.get("type") == "登录" else None
-                    if target is None:
+                    elif site_id in retry_sites:
+                        status_text = "需要重试"
+                    else:
+                        status_text = "签到结果未确认"
+                    all_data["signin"].append({
+                        "site": site_name,
+                        "status": status_text,
+                        "date": day_str,
+                        "day_obj": day,
+                        "site_id": site_id
+                    })
+
+            # 获取登录历史数据
+            login_history = self.get_data(key="登录-" + day_formatted)
+            if login_history and isinstance(login_history, dict):
+                # 获取完成登录的站点ID列表
+                done_sites = login_history.get("do", [])
+                retry_sites = login_history.get("retry", [])
+
+                # 为所有已完成登录的站点创建记录
+                for site_id in done_sites:
+                    site_name = self._get_site_display_name(site_id=site_id, sites_info=sites_info)
+                    if not site_name:
                         continue
-                    target.setdefault(sid, {})[key] = row
 
-            def status_dot(row):
-                if not row:
-                    return {"component": "VChip", "props": {"size": "x-small", "variant": "text", "color": "grey"},
-                            "content": "—"}
-                if row.get("success"):
-                    return {"component": "VChip", "props": {"size": "x-small", "color": "success"}, "content": "✓"}
-                if row.get("logged_in"):
-                    return {"component": "VChip", "props": {"size": "x-small", "color": "warning"}, "content": "登录"}
-                return {"component": "VChip", "props": {"size": "x-small", "color": "error"}, "content": "✗"}
+                    result = (login_history.get("results") or {}).get(str(site_id))
+                    if result:
+                        status_text = result.get("message") or "登录结果未确认"
+                    elif any(record.get("site") == site_name and record.get("date") == day_str
+                             for record in all_data["login"]):
+                        continue
+                    elif site_id in retry_sites:
+                        status_text = "登录需要重试"
+                    else:
+                        status_text = "登录结果未确认"
+                    all_data["login"].append({
+                        "site": site_name,
+                        "status": status_text,
+                        "date": day_str,
+                        "day_obj": day,
+                        "site_id": site_id
+                    })
 
-            headers = [{"text": "站点", "value": "site", "align": "start", "sortable": False}]
-            for d, label in zip(labels, day_keys):
-                headers.append({"text": label, "value": f"d_{d.strftime('%Y-%m-%d')}",
-                                "align": "center", "sortable": False})
-
-            rows = []
-            for sid, name in sorted(site_names.items(), key=lambda kv: str(kv[1])):
-                item = {"site": name}
-                for d in labels:
-                    key = d.strftime('%Y-%m-%d')
-                    label_key = f"{d.month}月{d.day}日"
-                    sign_row = sign_map.get(sid, {}).get(label_key)
-                    login_row = login_map.get(sid, {}).get(label_key)
-                    # 优先显示签到状态，未签到则显示登录状态。
-                    item[f"d_{key}"] = status_dot(sign_row or login_row)
-                rows.append(item)
-
+        # 如果没有数据且没有配置站点，显示提示信息
+        if not all_data["signin"] and not all_data["login"] and not self._sign_sites and not self._login_sites:
             return [{
-                "component": "VCard",
-                "props": {"class": "mb-3"},
-                "content": [
-                    {"component": "VCardTitle", "content": "签到 / 登录状态（最近 7 天）"},
-                    {"component": "VCardSubtitle",
-                     "content": "✓ 成功 · 登录=仅登录未签到 · ✗ 失败 · — 未执行"},
-                    {"component": "VDataTable", "props": {
-                        "headers": headers, "items": rows, "items-per-page": -1,
-                        "hide-default-footer": True, "density": "compact",
-                    }},
-                ],
+                'component': 'VAlert',
+                'props': {
+                    'type': 'info',
+                    'text': '暂无签到数据',
+                    'variant': 'tonal',
+                    'class': 'mt-4',
+                    'prepend-icon': 'mdi-information'
+                }
             }]
-        except Exception as e:
-            logger.error(f"生成签到详情页失败：{str(e)}")
-            return [{"component": "VAlert", "props": {"type": "error"},
-                     "content": f"详情页生成失败：{str(e)}"}]
 
+        # 按站点分组并去重数据
+        signin_site_data = {}
+        login_site_data = {}
+
+        # 处理签到数据 - 每个站点每天只保留一条最新记录
+        site_day_records = {}  # 用于去重: {site}_{date} -> record
+        for data in all_data["signin"]:
+            site_name = data.get("site", "未知站点")
+            date_str = data.get("date", "")
+            site_day_key = f"{site_name}_{date_str}"
+
+            # 存储或更新记录（如有多条取最新）
+            site_day_records[site_day_key] = data
+
+        # 整理去重后的数据
+        for key, record in site_day_records.items():
+            site_name = record.get("site", "未知站点")
+            if site_name not in signin_site_data:
+                signin_site_data[site_name] = []
+            signin_site_data[site_name].append(record)
+
+        # 处理登录数据 - 同样去重
+        site_day_records = {}  # 重置去重字典
+        for data in all_data["login"]:
+            site_name = data.get("site", "未知站点")
+            date_str = data.get("date", "")
+            site_day_key = f"{site_name}_{date_str}"
+
+            # 存储或更新记录
+            site_day_records[site_day_key] = data
+
+        # 整理去重后的数据
+        for key, record in site_day_records.items():
+            site_name = record.get("site", "未知站点")
+            if site_name not in login_site_data:
+                login_site_data[site_name] = []
+            login_site_data[site_name].append(record)
+
+        # 补齐已配置但暂无历史记录的站点，详情页能直接看出未记录项。
+        for site_id in self._resolve_site_ids(self._sign_sites):
+            site_name = self._get_site_display_name(site_id=site_id, sites_info=sites_info)
+            if not site_name:
+                continue
+            signin_site_data.setdefault(site_name, [])
+        for site_id in self._resolve_site_ids(self._login_sites):
+            site_name = self._get_site_display_name(site_id=site_id, sites_info=sites_info)
+            if not site_name:
+                continue
+            login_site_data.setdefault(site_name, [])
+
+        display_dates = date_list[:7]
+        today_label = self._date_label(day=date_list[0])
+        signin_stats = self._calculate_day_stats(site_data=signin_site_data, date_label=today_label)
+        login_stats = self._calculate_day_stats(site_data=login_site_data, date_label=today_label)
+
+        # 添加紧凑状态矩阵样式
+        return [
+            {
+                'component': 'style',
+                'text': """
+                .autosignin-page {
+                    display: flex;
+                    flex-direction: column;
+                    gap: 12px;
+                }
+                .autosignin-summary {
+                    display: grid;
+                    grid-template-columns: repeat(4, minmax(0, 1fr));
+                    gap: 8px;
+                }
+                .autosignin-stat {
+                    min-width: 0;
+                    padding: 10px 12px;
+                }
+                .autosignin-stat__head {
+                    display: flex;
+                    align-items: center;
+                    gap: 6px;
+                    min-width: 0;
+                    color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+                    font-size: .75rem;
+                    font-weight: 600;
+                    line-height: 1.25;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                    white-space: nowrap;
+                }
+                .autosignin-stat__head .v-icon {
+                    color: rgb(var(--app-card-accent-rgb));
+                }
+                .autosignin-stat__value {
+                    margin-top: 8px;
+                    font-size: 1.25rem;
+                    font-weight: 700;
+                    line-height: 1;
+                    letter-spacing: 0;
+                }
+                .autosignin-stat__meta {
+                    margin-top: 4px;
+                    color: rgba(var(--v-theme-on-surface), .56);
+                    font-size: .72rem;
+                    line-height: 1.25;
+                    white-space: nowrap;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                }
+                .autosignin-section {
+                    min-width: 0;
+                }
+                .autosignin-section-head {
+                    display: flex;
+                    align-items: center;
+                    gap: 8px;
+                    min-height: 30px;
+                    margin-bottom: 6px;
+                }
+                .autosignin-section-title {
+                    font-size: .95rem;
+                    font-weight: 700;
+                    letter-spacing: 0;
+                }
+                .autosignin-table-wrap {
+                    overflow-x: auto;
+                    border: 1px solid rgba(var(--v-theme-on-surface), .08);
+                    border-radius: 8px;
+                }
+                .autosignin-table {
+                    min-width: 620px;
+                }
+                .autosignin-table table {
+                    table-layout: fixed;
+                }
+                .autosignin-table th:first-child {
+                    width: 160px;
+                }
+                html[data-theme="transparent"] .autosignin-table-wrap,
+                .v-theme--transparent .autosignin-table-wrap {
+                    backdrop-filter: blur(var(--transparent-blur, 10px));
+                    background-color: rgba(var(--v-theme-surface), 0) !important;
+                }
+                html[data-theme="transparent"] .autosignin-table,
+                html[data-theme="transparent"] .autosignin-table .v-table__wrapper,
+                html[data-theme="transparent"] .autosignin-table table,
+                html[data-theme="transparent"] .autosignin-table tbody tr,
+                .v-theme--transparent .autosignin-table,
+                .v-theme--transparent .autosignin-table .v-table__wrapper,
+                .v-theme--transparent .autosignin-table table,
+                .v-theme--transparent .autosignin-table tbody tr {
+                    background-color: transparent !important;
+                }
+                .autosignin-table th {
+                    height: 34px !important;
+                    padding: 0 8px !important;
+                    color: rgba(var(--v-theme-on-surface), .62);
+                    font-size: .75rem;
+                    font-weight: 600 !important;
+                    white-space: nowrap;
+                }
+                .autosignin-table td {
+                    height: 38px !important;
+                    padding: 0 8px !important;
+                    vertical-align: middle;
+                }
+                .autosignin-table tbody tr:last-child td {
+                    border-bottom: 0 !important;
+                }
+                .autosignin-site-name {
+                    max-width: 160px;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                    white-space: nowrap;
+                    font-weight: 600;
+                    line-height: 1.2;
+                }
+                .autosignin-site-meta {
+                    margin-top: 2px;
+                    color: rgba(var(--v-theme-on-surface), .52);
+                    font-size: .68rem;
+                    line-height: 1.1;
+                }
+                .autosignin-status-cell {
+                    width: 180px;
+                    min-width: 92px;
+                    text-align: start;
+                }
+                .autosignin-dot-cell {
+                    width: 40px;
+                    text-align: center;
+                }
+                .autosignin-dot {
+                    width: 22px;
+                    height: 22px;
+                    display: inline-flex;
+                    align-items: center;
+                    justify-content: center;
+                    border-radius: 999px;
+                    border: 1px solid transparent;
+                    font-weight: 700;
+                }
+                .autosignin-dot .v-icon {
+                    opacity: 1;
+                }
+                .autosignin-dot--success {
+                    color: rgb(var(--v-theme-success));
+                    background: rgba(var(--v-theme-success), .24);
+                    border-color: rgba(var(--v-theme-success), .38);
+                }
+                .autosignin-dot--warning {
+                    color: rgb(var(--v-theme-warning));
+                    background: rgba(var(--v-theme-warning), .30);
+                    border-color: rgba(var(--v-theme-warning), .48);
+                }
+                .autosignin-dot--error {
+                    color: rgb(var(--v-theme-error));
+                    background: rgba(var(--v-theme-error), .26);
+                    border-color: rgba(var(--v-theme-error), .42);
+                }
+                .autosignin-dot--none {
+                    color: rgba(var(--v-theme-on-surface), .68);
+                    background: rgba(var(--v-theme-on-surface), .14);
+                    border-color: rgba(var(--v-theme-on-surface), .22);
+                }
+                @media (max-width: 720px) {
+                    .autosignin-page {
+                        gap: 10px;
+                    }
+                    .autosignin-summary {
+                        grid-template-columns: repeat(2, minmax(0, 1fr));
+                    }
+                    .autosignin-stat {
+                        padding: 8px 10px;
+                    }
+                    .autosignin-stat__value {
+                        font-size: 1.08rem;
+                    }
+                    .autosignin-table {
+                        min-width: 560px;
+                    }
+                    .autosignin-table th,
+                    .autosignin-table td {
+                        padding-left: 6px !important;
+                        padding-right: 6px !important;
+                    }
+                    .autosignin-site-name {
+                        max-width: 126px;
+                    }
+                    .autosignin-table th:first-child {
+                        width: 126px;
+                    }
+                    .autosignin-status-cell {
+                        width: 160px;
+                    }
+                    .autosignin-dot-cell {
+                        width: 34px;
+                    }
+                }
+                """
+            },
+            {
+                'component': 'div',
+                'props': {
+                    'class': 'autosignin-page'
+                },
+                'content': [
+                    self._build_summary(signin_stats=signin_stats, login_stats=login_stats, days=len(date_list)),
+                    self._build_status_section(
+                        title="签到状态",
+                        icon="mdi-calendar-check",
+                        site_data=signin_site_data,
+                        display_dates=display_dates,
+                        empty_text="暂无签到数据"
+                    ),
+                    self._build_status_section(
+                        title="登录状态",
+                        icon="mdi-login-variant",
+                        site_data=login_site_data,
+                        display_dates=display_dates,
+                        empty_text="暂无登录数据"
+                    )
+                ]
+            }
+        ]
+
+    @staticmethod
+    def _add_site_info(sites_info: dict, site_id: Any, site_name: Any) -> None:
+        """
+        记录站点ID到名称的映射，兼容历史记录中ID类型不一致的情况。
+        """
+        if site_id is None or not site_name:
+            return
+        sites_info[site_id] = site_name
+        sites_info[str(site_id)] = site_name
+
+    def _build_sites_info(self) -> dict:
+        """
+        汇总系统站点、索引器站点和自定义站点名称，供详情页历史记录反查。
+        """
+        sites_info = {}
+        for site in SitesHelper().get_indexers():
+            if not site.get("public"):
+                self._add_site_info(
+                    sites_info=sites_info,
+                    site_id=site.get("id"),
+                    site_name=site.get("name")
+                )
+        for site in SiteOper().list_order_by_pri():
+            self._add_site_info(
+                sites_info=sites_info,
+                site_id=getattr(site, "id", None),
+                site_name=getattr(site, "name", None)
+            )
+        for site in self.__custom_sites():
+            self._add_site_info(
+                sites_info=sites_info,
+                site_id=site.get("id"),
+                site_name=site.get("name")
+            )
+        return sites_info
+
+    @staticmethod
+    def _get_site_display_name(site_id, sites_info: dict) -> Optional[str]:
+        """
+        根据站点ID获取详情页中展示的站点名称，查不到时返回空值便于跳过。
+        """
+        site_id_str = str(site_id)
+        name = sites_info.get(site_id_str) or sites_info.get(site_id)
+        same_name_ids = {str(key) for key, value in sites_info.items() if value == name}
+        return f"{name}（{site_id_str}）" if name and len(same_name_ids) > 1 else name
+
+    @staticmethod
+    def _status_meta(status_text: str) -> dict:
+        """
+        将签到或登录状态文本转换为页面展示需要的颜色、图标和排序权重。
+        """
+        status_text = str(status_text or "").strip()
+        if "Cookie已失效" in status_text or "失效" in status_text:
+            return {
+                "level": "error",
+                "color": "error",
+                "icon": "mdi-cookie-off",
+                "label": status_text or "Cookie失效",
+                "sort": 0
+            }
+        if any(word in status_text for word in ("失败", "错误", "未成功", "未签到", "未簽到")):
+            return {
+                "level": "error",
+                "color": "error",
+                "icon": "mdi-alert-circle",
+                "label": status_text or "失败",
+                "sort": 0
+            }
+        if any(word in status_text for word in ("重试", "未确认", "未执行签到", "仿真签到成功")):
+            return {
+                "level": "warning",
+                "color": "warning",
+                "icon": "mdi-refresh",
+                "label": status_text or "需要重试",
+                "sort": 1
+            }
+        if "成功" in status_text or "已签到" in status_text:
+            return {
+                "level": "success",
+                "color": "success",
+                "icon": "mdi-check-circle",
+                "label": status_text or "成功",
+                "sort": 3
+            }
+        if status_text:
+            return {
+                "level": "none",
+                "color": "grey",
+                "icon": "mdi-help-circle-outline",
+                "label": status_text,
+                "sort": 2
+            }
+        return {
+            "level": "none",
+            "color": "grey",
+            "icon": "mdi-minus-circle-outline",
+            "label": "未记录",
+            "sort": 2
+        }
+
+    @staticmethod
+    def _latest_record(records: list, date_label: str = None) -> dict:
+        """
+        获取指定日期或整个记录列表中的最新一条记录。
+        """
+        filtered_records = records
+        if date_label:
+            filtered_records = [record for record in records if record.get("date") == date_label]
+        if not filtered_records:
+            return {}
+        try:
+            return sorted(
+                filtered_records,
+                key=lambda item: item.get("day_obj", datetime.min.date()),
+                reverse=True
+            )[0]
+        except Exception as e:
+            logger.debug(f"获取最新记录失败: {str(e)}")
+            return filtered_records[0]
+
+    @staticmethod
+    def _date_label(day) -> str:
+        """
+        将日期对象格式化为历史记录使用的月日标签。
+        """
+        return f"{day.month}月{day.day}日"
+
+    @classmethod
+    def _calculate_day_stats(cls, site_data: dict, date_label: str) -> dict:
+        """
+        统计指定日期下各站点的成功、异常和未记录数量。
+        """
+        stats = {
+            "total": len(site_data),
+            "recorded": 0,
+            "success": 0,
+            "warning": 0,
+            "error": 0,
+            "none": 0
+        }
+        for records in site_data.values():
+            record = cls._latest_record(records=records, date_label=date_label)
+            if not record:
+                stats["none"] += 1
+                continue
+            stats["recorded"] += 1
+            level = cls._status_meta(record.get("status", "")).get("level")
+            if level in stats:
+                stats[level] += 1
+        return stats
+
+    @staticmethod
+    def _build_stat_item(label: str, value: str, meta: str, color: str, icon: str) -> dict:
+        """
+        构建顶部紧凑统计块。
+        """
+        return {
+            'component': 'div',
+            'props': {
+                'class': 'autosignin-stat app-card-shell app-card-colorful',
+                'style': f'--app-card-accent-rgb: var(--v-theme-{color});'
+            },
+            'content': [
+                {
+                    'component': 'div',
+                    'props': {
+                        'class': 'autosignin-stat__head'
+                    },
+                    'content': [
+                        {
+                            'component': 'VIcon',
+                            'props': {
+                                'size': 'x-small',
+                                'color': color
+                            },
+                            'text': icon
+                        },
+                        {
+                            'component': 'span',
+                            'text': label
+                        }
+                    ]
+                },
+                {
+                    'component': 'div',
+                    'props': {
+                        'class': f'autosignin-stat__value text-{color}'
+                    },
+                    'text': value
+                },
+                {
+                    'component': 'div',
+                    'props': {
+                        'class': 'autosignin-stat__meta'
+                    },
+                    'text': meta
+                }
+            ]
+        }
+
+    @classmethod
+    def _build_summary(cls, signin_stats: dict, login_stats: dict, days: int) -> dict:
+        """
+        构建详情页顶部的签到和登录概要。
+        """
+        signin_total = signin_stats.get("total") or 0
+        login_total = login_stats.get("total") or 0
+        signin_problem_count = (signin_stats.get("error") or 0) + (signin_stats.get("warning") or 0)
+        signin_missing_count = signin_stats.get("none") or 0
+        signin_color = "info"
+        if signin_total:
+            signin_color = "success" if not signin_problem_count and not signin_missing_count else "warning"
+        if signin_total and signin_stats.get("error"):
+            signin_color = "error"
+
+        return {
+            'component': 'div',
+            'props': {
+                'class': 'autosignin-summary'
+            },
+            'content': [
+                cls._build_stat_item(
+                    label="今日签到",
+                    value=f"{signin_stats.get('success') or 0}/{signin_total}",
+                    meta=f"失败 {signin_stats.get('error') or 0} · 未确认 {signin_stats.get('warning') or 0} · 未记录 {signin_missing_count}",
+                    color=signin_color,
+                    icon="mdi-calendar-check"
+                ),
+                cls._build_stat_item(
+                    label="签到未完成",
+                    value=str(signin_problem_count),
+                    meta=f"失败 {signin_stats.get('error') or 0} · 未确认 {signin_stats.get('warning') or 0}",
+                    color="error" if signin_stats.get("error") else "warning",
+                    icon="mdi-alert-circle-outline"
+                ),
+                cls._build_stat_item(
+                    label="今日登录",
+                    value=f"{login_stats.get('success') or 0}/{login_total}",
+                    meta=f"异常 {(login_stats.get('error') or 0) + (login_stats.get('warning') or 0)} · 未记录 {login_stats.get('none') or 0}",
+                    color="success" if login_total and not login_stats.get("error") and not login_stats.get("warning") else "info",
+                    icon="mdi-login-variant"
+                ),
+                cls._build_stat_item(
+                    label="历史范围",
+                    value=f"{days}天",
+                    meta="矩阵显示最近7天",
+                    color="info",
+                    icon="mdi-history"
+                )
+            ]
+        }
+
+    @classmethod
+    def _build_status_section(cls, title: str, icon: str, site_data: dict, display_dates: list, empty_text: str) -> dict:
+        """
+        构建签到或登录状态区块，使用按站点排列的紧凑矩阵展示最近状态。
+        """
+        return {
+            'component': 'div',
+            'props': {
+                'class': 'autosignin-section'
+            },
+            'content': [
+                {
+                    'component': 'div',
+                    'props': {
+                        'class': 'autosignin-section-head'
+                    },
+                    'content': [
+                        {
+                            'component': 'VIcon',
+                            'props': {
+                                'size': 'small',
+                                'color': 'primary'
+                            },
+                            'text': icon
+                        },
+                        {
+                            'component': 'span',
+                            'props': {
+                                'class': 'autosignin-section-title'
+                            },
+                            'text': title
+                        },
+                        {
+                            'component': 'VSpacer'
+                        },
+                        {
+                            'component': 'VChip',
+                            'props': {
+                                'size': 'x-small',
+                                'variant': 'tonal',
+                                'color': 'primary'
+                            },
+                            'text': f"{len(site_data)} 个站点"
+                        }
+                    ]
+                },
+                cls._build_status_table(
+                    site_data=site_data,
+                    display_dates=display_dates,
+                    empty_text=empty_text
+                )
+            ]
+        }
+
+    @classmethod
+    def _build_status_table(cls, site_data: dict, display_dates: list, empty_text: str) -> dict:
+        """
+        构建按站点和日期交叉展示的状态表格。
+        """
+        if not site_data:
+            return {
+                'component': 'VAlert',
+                'props': {
+                    'type': 'info',
+                    'text': empty_text,
+                    'variant': 'tonal',
+                    'density': 'compact',
+                    'prepend-icon': 'mdi-information'
+                }
+            }
+
+        table_headers = [
+            {
+                'component': 'th',
+                'props': {
+                    'class': 'text-start'
+                },
+                'text': '站点'
+            },
+            {
+                'component': 'th',
+                'props': {
+                    'class': 'text-start autosignin-status-cell'
+                },
+                'text': '今日'
+            }
+        ]
+        for day in display_dates:
+            table_headers.append({
+                'component': 'th',
+                'props': {
+                    'class': 'text-center'
+                },
+                'text': f"{day.month}/{day.day}"
+            })
+
+        sorted_sites = sorted(
+            site_data.items(),
+            key=lambda item: cls._site_sort_key(site_name=item[0], records=item[1], display_dates=display_dates)
+        )
+        table_rows = []
+        for site_name, records in sorted_sites:
+            table_rows.append(cls._build_status_row(site_name=site_name, records=records, display_dates=display_dates))
+
+        return {
+            'component': 'div',
+            'props': {
+                'class': 'autosignin-table-wrap'
+            },
+            'content': [
+                {
+                    'component': 'VTable',
+                    'props': {
+                        'hover': True,
+                        'density': 'compact',
+                        'class': 'autosignin-table'
+                    },
+                    'content': [
+                        {
+                            'component': 'thead',
+                            'content': [
+                                {
+                                    'component': 'tr',
+                                    'content': table_headers
+                                }
+                            ]
+                        },
+                        {
+                            'component': 'tbody',
+                            'content': table_rows
+                        }
+                    ]
+                }
+            ]
+        }
+
+    @classmethod
+    def _site_sort_key(cls, site_name: str, records: list, display_dates: list) -> tuple:
+        """
+        生成站点行排序键，让今日异常和未记录站点优先展示。
+        """
+        today_label = cls._date_label(day=display_dates[0]) if display_dates else ""
+        today_record = cls._latest_record(records=records, date_label=today_label)
+        latest_record = cls._latest_record(records=records)
+        status_meta = cls._status_meta(today_record.get("status", "") if today_record else "")
+        latest_day = latest_record.get("day_obj", datetime.min.date()) if latest_record else datetime.min.date()
+        return status_meta.get("sort", 2), -latest_day.toordinal(), site_name
+
+    @classmethod
+    def _build_status_row(cls, site_name: str, records: list, display_dates: list) -> dict:
+        """
+        构建单个站点在状态矩阵中的一行。
+        """
+        today_label = cls._date_label(day=display_dates[0]) if display_dates else ""
+        today_record = cls._latest_record(records=records, date_label=today_label)
+        today_status = today_record.get("status", "") if today_record else ""
+        today_meta = cls._status_meta(today_status)
+        row_cells = [
+            {
+                'component': 'td',
+                'content': [
+                    {
+                        'component': 'div',
+                        'props': {
+                            'class': 'autosignin-site-name',
+                            'title': site_name
+                        },
+                        'text': site_name
+                    },
+                    {
+                        'component': 'div',
+                        'props': {
+                            'class': 'autosignin-site-meta'
+                        },
+                        'text': f"{len(records)} 条记录" if records else "暂无记录"
+                    }
+                ]
+            },
+            {
+                'component': 'td',
+                'props': {
+                    'class': 'autosignin-status-cell'
+                },
+                'content': [
+                    {
+                        'component': 'VChip',
+                        'props': {
+                            'size': 'x-small',
+                            'variant': 'tonal',
+                            'color': today_meta.get("color"),
+                            'prepend-icon': today_meta.get("icon")
+                        },
+                        'text': today_meta.get("label")
+                    }
+                ]
+            }
+        ]
+        for day in display_dates:
+            date_label = cls._date_label(day=day)
+            record = cls._latest_record(records=records, date_label=date_label)
+            row_cells.append({
+                'component': 'td',
+                'props': {
+                    'class': 'autosignin-dot-cell'
+                },
+                'content': [
+                    cls._build_status_dot(record=record, date_label=date_label)
+                ]
+            })
+        return {
+            'component': 'tr',
+            'content': row_cells
+        }
+
+    @classmethod
+    def _build_status_dot(cls, record: dict, date_label: str) -> dict:
+        """
+        构建矩阵中单日状态的图标点。
+        """
+        status_text = record.get("status", "") if record else ""
+        status_meta = cls._status_meta(status_text)
+        return {
+            'component': 'span',
+            'props': {
+                'class': f"autosignin-dot autosignin-dot--{status_meta.get('level')}",
+                'title': f"{date_label} {status_meta.get('label')}"
+            },
+            'content': [
+                {
+                    'component': 'VIcon',
+                    'props': {
+                        'size': 'x-small'
+                    },
+                    'text': status_meta.get("icon")
+                }
+            ]
+        }
