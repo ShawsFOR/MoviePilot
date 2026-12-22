@@ -52,7 +52,7 @@ class SiteSignIn(_PluginBase):
     plugin_name = "站点签到优化"
     plugin_desc = "Sunny / 高清杜比签到优化，解决签到失败与未确认。"
     plugin_icon = "signin.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "Shawson"
     author_url = "https://github.com/ShawsFOR/MoviePilot"
     plugin_config_prefix = "sitesignin_"
