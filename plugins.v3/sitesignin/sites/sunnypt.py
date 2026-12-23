@@ -17,6 +17,9 @@ class SunnyPT(_ISiteSigninHandler):
     签到请求必须携带该 Token，因此先兑换再调用。
     """
 
+    # 签到 / 登录前从 CookieCloud 同步最新 Cookie，Cookie 失效时换新后重试。
+    cookiecloud_sync = True
+
     site_url = "sunnypt.top"
     # 兑换会话与签到共用同一登录态，失败后不再重复调用做登录回退。
     signin_is_login = True

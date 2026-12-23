@@ -34,6 +34,9 @@ from app.sdk.network import RequestUtils
 class HDDolby(_ISiteSigninHandler):
     """高清杜比：Cookie 签到 attendance.php，API Key 不参与签到判定。"""
 
+    # 签到 / 登录前从 CookieCloud 同步最新 Cookie，Cookie 失效时换新后重试。
+    cookiecloud_sync = True
+
     site_url = "www.uhddolby.com"
     # 签到走 attendance.php，失败后回退首页确认登录，二者是不同入口，允许回退。
     signin_is_login = False

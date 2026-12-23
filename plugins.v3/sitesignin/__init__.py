@@ -14,6 +14,8 @@
 """
 
 import re
+import threading
+import time
 import traceback
 from datetime import datetime, timedelta
 from multiprocessing.dummy import Pool as ThreadPool
@@ -45,6 +47,15 @@ from app.sdk.plugin import _PluginBase
 from app.sdk.utilities import StringUtils
 from app.schemas.types import EventType, MessageType
 
+# MoviePilot 自带的 CookieCloud 下载/解密入口（v3.3.6+）。离线测试或旧版本可能缺失。
+try:
+    from app.adapters.external.cookiecloud import CookieCloudHelper
+except Exception:  # pragma: no cover - 兼容旧路径
+    try:
+        from app.sdk._legacy.cookiecloud import CookieCloudHelper
+    except Exception:
+        CookieCloudHelper = None
+
 
 class SiteSignIn(_PluginBase):
     """精简版站点签到：只签到勾选站点，Sunny 与高清杜比走专用处理器。"""
@@ -52,7 +63,7 @@ class SiteSignIn(_PluginBase):
     plugin_name = "站点签到优化"
     plugin_desc = "Sunny / 高清杜比签到优化，解决签到失败与未确认。"
     plugin_icon = "signin.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.2.1"
     plugin_author = "Shawson"
     author_url = "https://github.com/ShawsFOR/MoviePilot"
     plugin_config_prefix = "sitesignin_"
@@ -76,6 +87,7 @@ class SiteSignIn(_PluginBase):
     _login_sites: list = []
     _retry_keyword: Optional[str] = None
     _clean: bool = False
+    _cookiecloud_sync: bool = True
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -83,6 +95,7 @@ class SiteSignIn(_PluginBase):
         """加载配置并注册需要立即执行的任务。"""
         self.stop_service()
         self._rich_notify = (config or {}).get("rich_notify", True)
+        self._cookiecloud_sync = (config or {}).get("cookiecloud_sync", True)
         if config:
             self._enabled = config.get("enabled")
             self._cron = config.get("cron")
@@ -149,6 +162,7 @@ class SiteSignIn(_PluginBase):
             "login_sites": self._login_sites,
             "retry_keyword": self._retry_keyword,
             "clean": self._clean,
+            "cookiecloud_sync": self._cookiecloud_sync,
             "migrate_from": "",
         })
 
@@ -272,6 +286,15 @@ class SiteSignIn(_PluginBase):
                     },
                     {
                         'component': 'VRow',
+                        'content': [{
+                            'component': 'VCol', 'props': {'cols': 12, 'md': 6}, 'content': [{
+                                'component': 'VSwitch', 'props': {
+                                    'model': 'cookiecloud_sync', 'label': '自动从 CookieCloud 同步 Cookie（Sunny / 高清杜比）',
+                                    'hint': '签到 / 登录前直接读取 CookieCloud 最新 Cookie，发现更新就写回站点管理；Cookie 失效时自动换新 Cookie 重试一次。CookieCloud 中的 Cookie 本身已过期时仍需重新登录站点。',
+                                    'persistent-hint': True}}]}],
+                    },
+                    {
+                        'component': 'VRow',
                         'content': [
                             {'component': 'VCol', 'props': {'cols': 12, 'md': 4}, 'content': [{
                                 'component': 'VCronField', 'props': {
@@ -349,6 +372,7 @@ class SiteSignIn(_PluginBase):
             "sign_sites": [],
             "login_sites": [self._ALL_SITES],
             "retry_keyword": "",
+            "cookiecloud_sync": True,
             "migrate_from": "",
         }
 
@@ -610,19 +634,182 @@ class SiteSignIn(_PluginBase):
         copied["ua"] = resolved
         return copied
 
+    # ------------------------------------------------------------------ CookieCloud 同步
+
+    _COOKIECLOUD_TTL = 60
+    _COOKIECLOUD_LOCK = threading.Lock()
+    _COOKIE_FAILURE_HINTS = (
+        "Cookie 已失效", "Cookie已失效", "Cookie失效",
+        "会话令牌已失效", "无法用Cookie获取会话令牌",
+    )
+
+    @staticmethod
+    def _normalize_cookie_text(cookie: Any) -> tuple:
+        """把 Cookie 文本规范化成有序键值对，忽略顺序与空白差异。"""
+        pairs = []
+        for item in str(cookie or "").split(";"):
+            segment = item.strip()
+            if not segment:
+                continue
+            if "=" in segment:
+                name, value = segment.split("=", 1)
+                pairs.append((name.strip(), value.strip()))
+            else:
+                pairs.append((segment, ""))
+        return tuple(sorted(pairs))
+
+    @staticmethod
+    def _cookiecloud_helper():
+        """构造与 MoviePilot 同步一致的 CookieCloudHelper（按站点规则归组域名）。"""
+        if CookieCloudHelper is None:
+            raise RuntimeError("当前 MoviePilot 版本未提供 CookieCloudHelper")
+        try:
+            from app.application.site.protocol import site_domain
+            return CookieCloudHelper(domain_resolver=site_domain)
+        except Exception:
+            return CookieCloudHelper()
+
+    def _cookiecloud_download(self, force: bool = False) -> dict:
+        """读取 CookieCloud 最新 Cookie；同一轮内复用缓存，force 强制重新下载。"""
+        now = time.monotonic()
+        cache = getattr(self, "_cc_cookies", None)
+        fetched_at = getattr(self, "_cc_fetched_at", 0.0)
+        if not force and isinstance(cache, dict) and now - fetched_at < self._COOKIECLOUD_TTL:
+            return cache
+        with self._COOKIECLOUD_LOCK:
+            now = time.monotonic()
+            cache = getattr(self, "_cc_cookies", None)
+            fetched_at = getattr(self, "_cc_fetched_at", 0.0)
+            if not force and isinstance(cache, dict) and now - fetched_at < self._COOKIECLOUD_TTL:
+                return cache
+            try:
+                cookies, message = self._cookiecloud_helper().download()
+            except Exception as err:
+                logger.warning(f"读取 CookieCloud 失败：{err}")
+                self._cc_cookies = {}
+                self._cc_fetched_at = now
+                return {}
+            if cookies is None or not isinstance(cookies, dict):
+                logger.warning(f"读取 CookieCloud 失败：{message or '返回格式异常'}")
+                self._cc_cookies = {}
+                self._cc_fetched_at = now
+                return {}
+            self._cc_cookies = cookies
+            self._cc_fetched_at = now
+            if message:
+                logger.info(f"CookieCloud 同步提示：{message}")
+            return cookies
+
+    @classmethod
+    def _cookiecloud_cookie_for(cls, site_info: CommentedMap, site_module: Any, cookies: dict) -> str:
+        """从 CookieCloud 结果里找出该站点的 Cookie，优先精确域名，再按处理器域名规则兜底。"""
+        if not cookies:
+            return ""
+        url = str(site_info.get("url") or "")
+        host = cls._site_host(url)
+        domain = str(site_info.get("domain") or "").strip().lower()
+        if not domain or "://" in domain:
+            domain = host[4:] if host.startswith("www.") else host
+        candidates = []
+        for item in (domain, host):
+            if item and item not in candidates:
+                candidates.append(item)
+        if domain:
+            alt = "www." + domain if not domain.startswith("www.") else domain[4:]
+            if alt and alt not in candidates:
+                candidates.append(alt)
+        for key in candidates:
+            value = str(cookies.get(key) or "").strip()
+            if value:
+                return value
+        for key in sorted(cookies.keys(), key=lambda k: (len(str(k)), str(k))):
+            value = str(cookies.get(key) or "").strip()
+            if not value:
+                continue
+            try:
+                if site_module is not None and site_module.match(f"https://{str(key).lstrip('.')}"):
+                    return value
+            except Exception:
+                continue
+        return ""
+
+    @classmethod
+    def _save_site_cookie(cls, site_info: CommentedMap, cookie: str) -> bool:
+        """把新 Cookie 写回站点管理，供后续任务与其他功能复用。"""
+        domain = str(site_info.get("domain") or "").strip().lower()
+        if not domain or "://" in domain:
+            host = cls._site_host(site_info.get("url"))
+            domain = host[4:] if host.startswith("www.") else host
+        if not domain:
+            return False
+        try:
+            state, message = SiteOper().update_cookie(domain, cookie)
+        except Exception as err:
+            logger.warning(f"保存站点【{site_info.get('name')}】的 CookieCloud Cookie 失败：{err}")
+            return False
+        if state:
+            logger.info(f"站点【{site_info.get('name')}】已从 CookieCloud 同步最新 Cookie 到站点管理")
+            return True
+        logger.warning(f"保存站点【{site_info.get('name')}】Cookie 失败：{message}")
+        return False
+
+    def _sync_cookiecloud_site(self, site_info: CommentedMap, site_module: Any,
+                               force: bool = False) -> Tuple[CommentedMap, bool]:
+        """为声明了 cookiecloud_sync 的专用站点拉取 CookieCloud 最新 Cookie。"""
+        if not self._cookiecloud_sync or not getattr(site_module, "cookiecloud_sync", False):
+            return site_info, False
+        cookies = self._cookiecloud_download(force=force)
+        fresh = self._cookiecloud_cookie_for(site_info, site_module, cookies)
+        if not fresh:
+            return site_info, False
+        current = str(site_info.get("cookie") or "").strip()
+        if self._normalize_cookie_text(fresh) == self._normalize_cookie_text(current):
+            return site_info, False
+        saved = self._save_site_cookie(site_info, fresh)
+        updated = site_info.copy()
+        updated["cookie"] = fresh
+        logger.info(f"站点【{site_info.get('name')}】使用 CookieCloud 最新 Cookie"
+                    f"{'并已写回站点管理' if saved else '（写回站点管理失败，仅本次使用）'}")
+        return updated, True
+
+    @classmethod
+    def _is_cookie_failure(cls, message: Any) -> bool:
+        text = str(message or "")
+        return any(hint in text for hint in cls._COOKIE_FAILURE_HINTS)
+
+    def _run_special(self, site_info: CommentedMap, site_module: Any,
+                     action: str) -> Tuple[CommentedMap, Tuple[bool, str]]:
+        """调用专用处理器；Cookie 失效时从 CookieCloud 换新 Cookie 重试一次。"""
+        method = "signin" if action == "签到" else "login"
+        prefix = "签到" if action == "签到" else "模拟登录"
+        try:
+            state, message = getattr(site_module(), method)(site_info)
+        except Exception as err:
+            traceback.print_exc()
+            state, message = False, f"{prefix}失败：{str(err)}"
+        if not state and self._is_cookie_failure(message):
+            refreshed, changed = self._sync_cookiecloud_site(site_info, site_module, force=True)
+            if changed:
+                logger.info(f"站点【{site_info.get('name')}】{action}时 Cookie 失效，"
+                            f"已从 CookieCloud 更新 Cookie，重试{action}")
+                site_info = refreshed
+                try:
+                    state, message = getattr(site_module(), method)(site_info)
+                except Exception as err:
+                    traceback.print_exc()
+                    state, message = False, f"{prefix}失败：{str(err)}"
+        return site_info, (state, message)
+
     def signin_site(self, site_info: CommentedMap) -> SiteResult:
         """优先专用/Cookie 签到；未提供会话时才仅验证 API 登录。"""
         site_info = self._with_site_ua(site_info)
         site_module = self.__build_class(site_info.get("url"))
+        site_info, _ = self._sync_cookiecloud_site(site_info, site_module)
         start_time = datetime.now()
         api_result = None
         api_only = self._api_login_preferred(site_info, site_module, "signin")
         if site_module and hasattr(site_module, "signin") and not api_only:
-            try:
-                state, message = site_module().signin(site_info)
-            except Exception as e:
-                traceback.print_exc()
-                state, message = False, f"签到失败：{str(e)}"
+            site_info, (state, message) = self._run_special(site_info, site_module, "签到")
             result = self._site_result(site_info.get("name"), state, message, "签到")
         elif not api_only and str(site_info.get("cookie") or "").strip():
             result = self.__signin_base(site_info)
@@ -714,6 +901,7 @@ class SiteSignIn(_PluginBase):
     def login_site(self, site_info: CommentedMap) -> SiteResult:
         site_info = self._with_site_ua(site_info)
         site_module = self.__build_class(site_info.get("url"))
+        site_info, _ = self._sync_cookiecloud_site(site_info, site_module)
         start_time = datetime.now()
         result = self._login_result(site_info, site_module)
         seconds = (datetime.now() - start_time).seconds
@@ -727,11 +915,7 @@ class SiteSignIn(_PluginBase):
     def _login_result(self, site_info: CommentedMap, site_module: Any) -> SiteResult:
         if site_module and hasattr(site_module, "login") \
                 and not self._api_login_preferred(site_info, site_module, "login"):
-            try:
-                state, message = site_module().login(site_info)
-            except Exception as e:
-                traceback.print_exc()
-                state, message = False, f"模拟登录失败：{str(e)}"
+            site_info, (state, message) = self._run_special(site_info, site_module, "登录")
         else:
             api_result = self._api_login_result(site_info)
             if api_result is not None:

@@ -3,7 +3,7 @@
     "name": "站点签到优化",
     "description": "Sunny / 高清杜比签到优化，解决签到失败与未确认问题。仅处理勾选站点，Sunny 走专用 API 签到、高清杜比走 Cookie 网页签到，区分「签到成功」与「仅登录未签到」。",
     "labels": "站点",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "icon": "https://raw.githubusercontent.com/ShawsFOR/MoviePilot/main/icons/signin.png",
     "author": "Shawson",
     "author_url": "https://github.com/ShawsFOR/MoviePilot",
@@ -11,6 +11,7 @@
     "system_version": ">=3.3.6",
     "release": true,
     "history": {
+      "v1.2.1": "新增 CookieCloud 自动同步：签到/登录前直接读取 CookieCloud 最新 Cookie，有变化就写回站点管理，Cookie 失效时自动换新 Cookie 重试一次（Sunny / 高清杜比，可在配置中关闭）。",
       "v1.2.0": "恢复上游全部站点专用处理器（修复高清视界、学校、听听歌走通用逻辑导致的未确认/失败）；高清杜比区分登录页与两步验证页，避免误报；兼容 Cookie 已失效文案。",
       "v1.1.0": "恢复原插件完整详情页数据展示（四张统计卡片 + 7 天签到状态矩阵）；补齐插件图标；新增「从原插件迁移历史数据」，可一键导入原 autosignin 的历史记录。",
       "v1.0.0": "精简版站点签到：Sunny 强化 API 签到（超时保底 60s、提交后回查、业务码区分）；高清杜比改用 Cookie 访问 attendance.php 真正签到，API Key 不冒充签到，兼容新旧域名并识别两步验证。"

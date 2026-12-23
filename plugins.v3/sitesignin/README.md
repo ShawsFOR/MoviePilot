@@ -30,6 +30,18 @@
 5. HTTP 401/403/429/5xx、Cloudflare 挑战、登录表单（Cookie 失效）分别分类，失败原因清晰。
 6. 提交后未确认时回读一次签到页再判定，避免异步跳转漏判。
 
+## CookieCloud 自动同步（Sunny / 高清杜比）
+
+MoviePilot 自带 CookieCloud 定时同步，但周期较长（默认 24 小时）。本插件在签到 / 登录前会**直接读取一次 CookieCloud 最新数据**：
+
+- 只处理 Sunny 与高清杜比（处理器的 `cookiecloud_sync = True`），按站点域名匹配 Cookie（高清杜比兼容 `uhddolby.com` / `hddolby.com` 新旧域）。
+- 与站点管理里的 Cookie 不同时，通过 `SiteOper.update_cookie` **写回站点管理**，并立即用新 Cookie 执行签到 / 登录。
+- 专用处理器返回「Cookie 已失效 / 会话令牌已失效」时，会强制重新拉取一次 CookieCloud；拿到不同的新 Cookie 就自动重试一次。
+- 同一轮任务内 CookieCloud 只下载一次（多站点共享缓存）；CookieCloud 未配置、读取失败或未提供 `CookieCloudHelper` 时自动跳过，不影响原有流程。
+- 配置项「自动从 CookieCloud 同步 Cookie（Sunny / 高清杜比）」默认开启，可关闭。
+
+> 如果 CookieCloud 里的 Cookie 本身也已过期（浏览器里已退出登录），插件拿到的仍是失效 Cookie，此时仍需先在浏览器重新登录站点，再让插件同步。
+
 ## Sunny 优化点
 
 沿用并保留上游 `sunnypt.py` 的强化逻辑：
@@ -96,4 +108,5 @@ python3 tests/test_signin.py            # 两个站点的签到/失败/未确认
 python3 tests/test_dispatch.py          # 处理器分派、登录站点默认全部、表单
 python3 tests/test_migrate.py           # 历史数据迁移
 python3 tests/test_handlers_restored.py # 恢复的专用处理器（高清视界/学校/听听歌）与杜比判定
+python3 tests/test_cookiecloud.py       # CookieCloud 自动同步、失效重试、域名匹配
 ```

@@ -121,12 +121,16 @@ def install():
     oper = _module("app.db.oper"); oper.__path__ = []
     site = _module("app.db.oper.site")
     class SiteOper:
+        updated = {}
         def list_order_by_pri(self):
             return []
         def success(self, *a, **k):
             pass
         def fail(self, *a, **k):
             pass
+        def update_cookie(self, domain, cookies):
+            SiteOper.updated[domain] = cookies
+            return True, "更新站点Cookie成功"
     site.SiteOper = SiteOper
 
     # app.foundation.reflection
