@@ -1,0 +1,166 @@
+"""最小 MoviePilot app.* 替身，供离线导入插件与处理器。"""
+import os
+import sys
+import types
+from types import SimpleNamespace
+
+
+def _module(name):
+    m = types.ModuleType(name)
+    sys.modules[name] = m
+    return m
+
+
+def install():
+    if getattr(sys.modules, "_sitesignin_stubbed", False):
+        return
+
+    # app 根
+    app = _module("app")
+    app.__path__ = []
+
+    # app.schemas
+    schemas = _module("app.schemas")
+    class Response:
+        def __init__(self, success=False, message="", data=None):
+            self.success, self.message, self.data = success, message, data
+    schemas.Response = Response
+
+    # app.plugins -> plugins.v3 目录，使 sitesignin 作为普通包加载其 __init__.py
+    plugins = _module("app.plugins")
+    PLUGINS_V3 = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "plugins.v3")
+    plugins.__path__ = [PLUGINS_V3]
+
+    # app.sdk.*
+    sdk = _module("app.sdk"); sdk.__path__ = []
+    config = _module("app.sdk.config")
+    from pathlib import Path
+    config.settings = SimpleNamespace(
+        PROXY=None, PROXY_SERVER=None, TZ="Asia/Shanghai",
+        API_TOKEN="test-token", USER_AGENT="MP-UA", SITE_USER_AGENT="",
+        TEMP_PATH=Path("/tmp"),
+    )
+    logging = _module("app.sdk.logging")
+    class _Logger:
+        def __getattr__(self, _):
+            return lambda *a, **k: None
+    logging.logger = _Logger()
+
+    network = _module("app.sdk.network"); network.__path__ = []
+    class RequestUtils:
+        def __init__(self, *a, **k):
+            self.kwargs = k
+        def get_res(self, url=None, **k):
+            return None
+        def post_res(self, url=None, **k):
+            return None
+    network.RequestUtils = RequestUtils
+    network.SitesHelper = type("SitesHelper", (), {"get_indexers": lambda self: [], "get_indexer": lambda self, d: None})
+    network.SiteUtils = type("SiteUtils", (), {"is_logged_in": staticmethod(lambda s: False)})
+
+    utilities = _module("app.sdk.utilities"); utilities.__path__ = []
+    class StringUtils:
+        @staticmethod
+        def url_equal(a, b):
+            return str(a).strip("/").lower() == str(b).strip("/").lower()
+        @staticmethod
+        def get_url_domain(url):
+            from urllib.parse import urlsplit
+            return (urlsplit(url if "//" in str(url) else f"//{url}").hostname or "").lower()
+    utilities.StringUtils = StringUtils
+
+    plugin = _module("app.sdk.plugin"); plugin.__path__ = []
+    class _DataRow:
+        def __init__(self, key, value):
+            self.key = key
+            self.value = value
+
+    class _PluginBase:
+        def __init__(self):
+            self._data_store = {}  # {(plugin_id, key): value}
+        def get_data(self, key=None, plugin_id=None):
+            pid = plugin_id or self.__class__.__name__
+            if key is not None:
+                return self._data_store.get((pid, key))
+            return [_DataRow(k, v) for (p, k), v in self._data_store.items() if p == pid]
+        def save_data(self, key, value, plugin_id=None):
+            pid = plugin_id or self.__class__.__name__
+            self._data_store[(pid, key)] = value
+        def del_data(self, key, plugin_id=None):
+            pid = plugin_id or self.__class__.__name__
+            self._data_store.pop((pid, key), None)
+        def update_config(self, config):
+            pass
+        def post_message(self, **k):
+            pass
+        def get_configured_sites(self):
+            return []
+    plugin._PluginBase = _PluginBase
+
+    events = _module("app.sdk.events")
+    class _EM:
+        def send_event(self, *a, **k):
+            pass
+    events.eventmanager = _EM(); events.Event = object
+
+    # app.adapters.network.browser
+    adapters = _module("app.adapters"); adapters.__path__ = []
+    anet = _module("app.adapters.network"); anet.__path__ = []
+    browser = _module("app.adapters.network.browser")
+    class PlaywrightHelper:
+        def get_page_source(self, **k):
+            return ""
+    browser.PlaywrightHelper = PlaywrightHelper
+
+    # app.adapters.network.cloudflare (result.py 用)
+    cloudflare = _module("app.adapters.network.cloudflare")
+    cloudflare.under_challenge = lambda source: False
+
+    # app.db.oper.site
+    db = _module("app.db"); db.__path__ = []
+    oper = _module("app.db.oper"); oper.__path__ = []
+    site = _module("app.db.oper.site")
+    class SiteOper:
+        def list_order_by_pri(self):
+            return []
+        def success(self, *a, **k):
+            pass
+        def fail(self, *a, **k):
+            pass
+    site.SiteOper = SiteOper
+
+    # app.foundation.reflection
+    foundation = _module("app.foundation"); foundation.__path__ = []
+    reflection = _module("app.foundation.reflection")
+    class ModuleHelper:
+        @staticmethod
+        def load(path, filter_func=None):
+            return []
+    reflection.ModuleHelper = ModuleHelper
+
+    # app.schemas.types
+    types_mod = _module("app.schemas.types")
+    class EventType:
+        PluginAction = "plugin_action"
+    class MessageType:
+        SiteMessage = "site_message"
+    types_mod.EventType = EventType; types_mod.MessageType = MessageType
+
+    # app.sdk.notification
+    notification = _module("app.sdk.notification")
+    class NotificationField:
+        def __init__(self, *a, **k): pass
+    class NotificationBlock:
+        def __init__(self, *a, **k): pass
+    class NotificationContent:
+        def __init__(self, *a, **k): pass
+    class PluginNotificationSample:
+        def __init__(self, *a, **k): pass
+    class PluginNotificationType:
+        def __init__(self, *a, **k): pass
+    for n, o in [("NotificationField", NotificationField), ("NotificationBlock", NotificationBlock),
+                 ("NotificationContent", NotificationContent), ("PluginNotificationSample", PluginNotificationSample),
+                 ("PluginNotificationType", PluginNotificationType)]:
+        setattr(notification, n, o)
+
+    sys.modules["_sitesignin_stubbed"] = True

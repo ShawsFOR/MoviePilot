@@ -11,7 +11,7 @@
 
 | 项目 | 上游 autosignin | 本插件 |
 |---|---|---|
-| 站点范围 | 内置 25 个专用处理器 | 仅内置 Sunny、高清杜比两个专用处理器，其余站点走通用 `attendance.php` 签到 |
+| 站点范围 | 内置 25 个专用处理器 | 保留上游全部 25 个专用处理器（Sunny、高清杜比另做专门优化） |
 | 高清杜比 | 当作 API 站点，只用 RSSKEY 做连接检测 → 永远「登录成功，签到未确认」 | 用 Cookie 真正访问 `attendance.php` 签到；API Key 不冒充签到 |
 | 签到站点 | 可选全部 / 勾选 | 仅签到勾选的站点 |
 | 登录站点 | 单独勾选 | 可勾选，也可选「全部」使用站点管理里的全部站点；留空按全部处理 |
@@ -69,7 +69,8 @@ sitesignin/
 └── sites/
     ├── __init__.py      站点处理器基类（移植自上游）
     ├── sunnypt.py       Sunny 专用签到
-    └── hddolby.py       高清杜比专用签到（本次新增）
+    ├── hddolby.py       高清杜比专用签到（本次新增）
+    └── *.py             其余上游站点专用处理器（高清视界、学校、听听歌等全部保留）
 ```
 
 ## 详情页
@@ -91,6 +92,8 @@ sitesignin/
 仓库 `tests/` 下提供离线回归（用替身模拟 MoviePilot 的 `app.*` 与网络响应）：
 
 ```bash
-python3 tests/test_signin.py     # 两个站点的签到/失败/未确认判定
-python3 tests/test_dispatch.py   # 处理器分派、登录站点默认全部、表单
+python3 tests/test_signin.py            # 两个站点的签到/失败/未确认判定
+python3 tests/test_dispatch.py          # 处理器分派、登录站点默认全部、表单
+python3 tests/test_migrate.py           # 历史数据迁移
+python3 tests/test_handlers_restored.py # 恢复的专用处理器（高清视界/学校/听听歌）与杜比判定
 ```

@@ -90,10 +90,11 @@ class HDDolby(_ISiteSigninHandler):
             return False, "签到失败，签到页返回空页面"
         if is_challenge_page(page):
             return False, "签到失败，站点被 Cloudflare 等防护拦截，请开启浏览器仿真"
-        if self._has_two_step(page):
-            return False, "签到失败，站点要求两步验证，请先在网页完成两步验证后更新 Cookie"
+        # 先判登录表单：未登录时会跳转到登录页，登录页里的字样不应被误判为两步验证。
         if has_login_form(page):
             return False, "签到失败，Cookie 已失效，请重新登录后更新 Cookie"
+        if self._has_two_step(page):
+            return False, "签到失败，站点要求两步验证，请先在网页完成两步验证后更新 Cookie"
 
         verified, message = self._verify(page, site_info)
         if verified:
@@ -189,15 +190,22 @@ class HDDolby(_ISiteSigninHandler):
         return False, ""
 
     def _has_two_step(self, page: str) -> bool:
-        """识别两步验证/二次验证拦截页：需同时出现验证字样与可提交的验证入口。"""
+        """识别两步验证/二次验证拦截页：验证字样 + 真正的验证码输入入口。
+
+        只看任意 <button> 太宽松，登录页或普通页面含「两步验证」说明时会被误判，
+        这里要求出现 otp/code/verify 类输入框，或数字输入框配合验证码字样。
+        """
         lowered = page.lower()
         if not any(hint in lowered for hint in self._twostep_hints):
             return False
-        # 必须有输入或提交控件才算拦截页，避免正文里提到「两步验证」的说明误伤。
-        return bool(re.search(
-            r"<input[^>]*(?:type\s*=\s*[\"']?(?:text|number|password)|name\s*=\s*[\"']?(?:code|otp|verify))",
+        if re.search(
+            r"<input[^>]*(?:name|id)\s*=\s*[\"'][^\"']*(?:code|otp|totp|2fa|verify|token)[^\"']*[\"']",
             lowered,
-        )) or bool(re.search(r"<button[^>]*>|type\s*=\s*[\"']?submit", lowered))
+        ):
+            return True
+        return bool(re.search(r"<input[^>]*type\s*=\s*[\"']?(?:number|tel)", lowered)) and bool(
+            re.search(r"验证码|驗證碼|verification code|auth code", lowered)
+        )
 
     @staticmethod
     def _http_failure(status: int) -> str:

@@ -52,7 +52,7 @@ class SiteSignIn(_PluginBase):
     plugin_name = "站点签到优化"
     plugin_desc = "Sunny / 高清杜比签到优化，解决签到失败与未确认。"
     plugin_icon = "signin.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     plugin_author = "Shawson"
     author_url = "https://github.com/ShawsFOR/MoviePilot"
     plugin_config_prefix = "sitesignin_"
@@ -492,7 +492,8 @@ class SiteSignIn(_PluginBase):
             site_name = s[0]
             site_id = site.get("id")
             results[str(site_id)] = {"success": s.success, "message": s.message, "logged_in": s.logged_in}
-            if site_id not in reused_ids and not s.logged_in and 'Cookie已失效' in s.message \
+            if site_id not in reused_ids and not s.logged_in \
+                    and ("Cookie已失效" in s.message or "Cookie 已失效" in s.message) \
                     and site_id in builtin_site_ids:
                 logger.info(f"触发站点 {site_name} 自动登录更新Cookie和Ua")
                 self.eventmanager.send_event(EventType.PluginAction,
