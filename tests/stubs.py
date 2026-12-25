@@ -78,6 +78,10 @@ def install():
     class _PluginBase:
         def __init__(self):
             self._data_store = {}  # {(plugin_id, key): value}
+            self._plugin_configs = {}  # {plugin_id: config dict}（get_config 测试用）
+            self._last_config = None
+            self.systemconfig = SimpleNamespace(get=lambda *a, **k: None)
+            self.chain = None
         def get_data(self, key=None, plugin_id=None):
             pid = plugin_id or self.__class__.__name__
             if key is not None:
@@ -89,8 +93,11 @@ def install():
         def del_data(self, key, plugin_id=None):
             pid = plugin_id or self.__class__.__name__
             self._data_store.pop((pid, key), None)
-        def update_config(self, config):
-            pass
+        def update_config(self, config, plugin_id=None):
+            self._last_config = dict(config)
+        def get_config(self, plugin_id=None):
+            pid = plugin_id or self.__class__.__name__
+            return self._plugin_configs.get(pid)
         def post_message(self, **k):
             pass
         def get_configured_sites(self):
@@ -101,6 +108,10 @@ def install():
     class _EM:
         def send_event(self, *a, **k):
             pass
+        def register(self, *a, **k):
+            def decorator(func):
+                return func
+            return decorator
     events.eventmanager = _EM(); events.Event = object
 
     # app.adapters.network.browser
@@ -122,8 +133,11 @@ def install():
     site = _module("app.db.oper.site")
     class SiteOper:
         updated = {}
+        active = []
         def list_order_by_pri(self):
             return []
+        def list_active(self):
+            return list(SiteOper.active)
         def success(self, *a, **k):
             pass
         def fail(self, *a, **k):
@@ -132,6 +146,46 @@ def install():
             SiteOper.updated[domain] = cookies
             return True, "更新站点Cookie成功"
     site.SiteOper = SiteOper
+
+    # app.db.oper.downloadhistory / subscribe
+    dh_mod = _module("app.db.oper.downloadhistory")
+    class DownloadHistoryOper:
+        def __init__(self):
+            pass
+        def get_by_hash(self, download_hash):
+            return None
+    dh_mod.DownloadHistoryOper = DownloadHistoryOper
+    sub_mod = _module("app.db.oper.subscribe")
+    class SubscribeOper:
+        def __init__(self):
+            pass
+        def get(self, sid):
+            return None
+        def update(self, sid, payload):
+            return None
+        def list_by_media_identity(self, media_source=None, media_id=None, **kwargs):
+            return []
+    sub_mod.SubscribeOper = SubscribeOper
+
+    # app.sdk.media（build_media_key / resolve_media_identity）
+    media_mod = _module("app.sdk.media")
+    def _media_identity_value(obj, name):
+        if isinstance(obj, dict):
+            return obj.get(name)
+        return getattr(obj, name, None)
+    def resolve_media_identity(media=None, media_source=None, media_id=None):
+        if media_source is None and media_id is None and media is not None:
+            media_source = _media_identity_value(media, "media_source")
+            media_id = _media_identity_value(media, "media_id")
+        if not media_source or media_id in (None, "", "0"):
+            return None, None
+        return media_source, str(media_id)
+    def build_media_key(media_source, media_id):
+        if not media_source or media_id in (None, "", "0"):
+            return ""
+        return f"{media_source}:{media_id}"
+    media_mod.resolve_media_identity = resolve_media_identity
+    media_mod.build_media_key = build_media_key
 
     # app.foundation.reflection
     foundation = _module("app.foundation"); foundation.__path__ = []
@@ -146,9 +200,21 @@ def install():
     types_mod = _module("app.schemas.types")
     class EventType:
         PluginAction = "plugin_action"
+        SubscribeAdded = "subscribe.added"
+        DownloadAdded = "download.added"
     class MessageType:
         SiteMessage = "site_message"
+    class SystemConfigKey:
+        RssSites = "RssSites"
+    from enum import Enum
+    class MediaType(Enum):
+        MOVIE = "电影"
+        TV = "电视剧"
+        MUSIC = "音乐"
+        COLLECTION = "系列"
+        UNKNOWN = "未知"
     types_mod.EventType = EventType; types_mod.MessageType = MessageType
+    types_mod.SystemConfigKey = SystemConfigKey; types_mod.MediaType = MediaType
 
     # app.sdk.notification
     notification = _module("app.sdk.notification")

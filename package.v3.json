@@ -16,5 +16,20 @@
       "v1.1.0": "恢复原插件完整详情页数据展示（四张统计卡片 + 7 天签到状态矩阵）；补齐插件图标；新增「从原插件迁移历史数据」，可一键导入原 autosignin 的历史记录。",
       "v1.0.0": "精简版站点签到：Sunny 强化 API 签到（超时保底 60s、提交后回查、业务码区分）；高清杜比改用 Cookie 访问 attendance.php 真正签到，API Key 不冒充签到，兼容新旧域名并识别两步验证。"
     }
+  },
+  "SubscribeGroupPlus": {
+    "name": "订阅规则自动填充优化版",
+    "description": "电视剧下载后自动填充订阅规则（优化版）：修复特效复合标签（HDR DoVi 等）原样落库与规则顺序依赖，恢复并重做制作组填充，支持标签/标题/Web源规则匹配、二级分类自定义填充及原插件配置与历史导入。",
+    "labels": "订阅",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/ShawsFOR/MoviePilot/main/icons/teamwork.png",
+    "author": "Shawson",
+    "author_url": "https://github.com/ShawsFOR/MoviePilot",
+    "level": 2,
+    "system_version": ">=3.3.6",
+    "release": true,
+    "history": {
+      "v1.0.0": "参考 Lyzd1 的订阅规则自动填充 v3.5.1 重写为 MP v3 原生插件：特效复合标签拆分为顺序无关正则（带词边界）；制作组仅约束制作组，修复 HDR.+CHDWEB 类顺序陷阱；同时启用制作组与规则匹配使用环视 AND；恢复旧配置「制作组」选项；新增覆盖已有规则开关、按季记录已处理、原插件配置与历史一键导入、异常容错与历史内容兼容展示。"
+    }
   }
 }
