@@ -219,18 +219,48 @@ def install():
     # app.sdk.notification
     notification = _module("app.sdk.notification")
     class NotificationField:
-        def __init__(self, *a, **k): pass
+        def __init__(self, label="", value="", full_width=False, **k):
+            self.label, self.value, self.full_width = label, value, full_width
+            self.__dict__.update(k)
     class NotificationBlock:
-        def __init__(self, *a, **k): pass
+        def __init__(self, title="", text="", collapsed=False, **k):
+            self.title, self.text, self.collapsed = title, text, collapsed
+            self.__dict__.update(k)
     class NotificationContent:
-        def __init__(self, *a, **k): pass
+        def __init__(self, title="", fields=None, blocks=None, footer="", **k):
+            self.title, self.fields, self.blocks, self.footer = title, fields or [], blocks or [], footer
+            self.__dict__.update(k)
     class PluginNotificationSample:
-        def __init__(self, *a, **k): pass
+        def __init__(self, **k):
+            self.__dict__.update(k)
     class PluginNotificationType:
-        def __init__(self, *a, **k): pass
+        def __init__(self, **k):
+            self.__dict__.update(k)
     for n, o in [("NotificationField", NotificationField), ("NotificationBlock", NotificationBlock),
                  ("NotificationContent", NotificationContent), ("PluginNotificationSample", PluginNotificationSample),
                  ("PluginNotificationType", PluginNotificationType)]:
         setattr(notification, n, o)
+
+    # app.application.scheduling：记录插件一次性重试任务
+    application = _module("app.application"); application.__path__ = []
+    scheduling = _module("app.application.scheduling")
+    class _SchedulingStub:
+        once_jobs = []
+        removed = []
+        @classmethod
+        def reset(cls):
+            cls.once_jobs = []
+            cls.removed = []
+    def add_plugin_once_job(plugin_id, job_id, func, name, delay_seconds=0, func_kwargs=None):
+        _SchedulingStub.once_jobs.append(SimpleNamespace(
+            plugin_id=plugin_id, job_id=job_id, func=func, name=name,
+            delay_seconds=delay_seconds, func_kwargs=func_kwargs,
+        ))
+        return True
+    def remove_plugin_once_job(plugin_id, job_id):
+        _SchedulingStub.removed.append((plugin_id, job_id))
+    scheduling.add_plugin_once_job = add_plugin_once_job
+    scheduling.remove_plugin_once_job = remove_plugin_once_job
+    scheduling._SchedulingStub = _SchedulingStub
 
     sys.modules["_sitesignin_stubbed"] = True

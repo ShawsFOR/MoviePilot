@@ -56,6 +56,11 @@ except Exception:  # pragma: no cover - 兼容旧路径
     except Exception:
         CookieCloudHelper = None
 
+_LEGACY_REUSED_LOGIN = "登录成功（签到任务已确认）"
+_REUSED_LOGIN = "登录成功（复用登录结果）"
+_SAME_DAY_RETRY_JOB_ID = "same_day_retry"
+_SAME_DAY_RETRY_CUTOFF = (23, 30)
+
 
 class SiteSignIn(_PluginBase):
     """精简版站点签到：只签到勾选站点，Sunny 与高清杜比走专用处理器。"""
@@ -63,7 +68,7 @@ class SiteSignIn(_PluginBase):
     plugin_name = "站点签到优化"
     plugin_desc = "Sunny / 高清杜比签到优化，解决签到失败与未确认。"
     plugin_icon = "signin.png"
-    plugin_version = "1.2.1"
+    plugin_version = "1.2.2"
     plugin_author = "Shawson"
     author_url = "https://github.com/ShawsFOR/MoviePilot"
     plugin_config_prefix = "sitesignin_"
@@ -88,6 +93,8 @@ class SiteSignIn(_PluginBase):
     _retry_keyword: Optional[str] = None
     _clean: bool = False
     _cookiecloud_sync: bool = True
+    _retry_count: int = 3
+    _retry_interval: int = 120
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -106,6 +113,8 @@ class SiteSignIn(_PluginBase):
             self._login_sites = config.get("login_sites") or []
             self._retry_keyword = config.get("retry_keyword")
             self._clean = config.get("clean")
+            self._retry_count = self._to_int(config.get("retry_count"), 3, minimum=0)
+            self._retry_interval = self._to_int(config.get("retry_interval"), 120, minimum=0)
 
             # 过滤掉已删除的站点
             all_sites = [site.id for site in SiteOper().list_order_by_pri()] + \
@@ -133,6 +142,8 @@ class SiteSignIn(_PluginBase):
                 "app.plugins.sitesignin.sites",
                 filter_func=lambda _, obj: hasattr(obj, "match"),
             )
+            if self._enabled and not self._onlyonce:
+                self.__restore_same_day_retry()
             if self._onlyonce:
                 self._scheduler = BackgroundScheduler(timezone=settings.TZ)
                 logger.info("站点签到优化服务启动，立即运行一次")
@@ -163,6 +174,8 @@ class SiteSignIn(_PluginBase):
             "retry_keyword": self._retry_keyword,
             "clean": self._clean,
             "cookiecloud_sync": self._cookiecloud_sync,
+            "retry_count": self._retry_count,
+            "retry_interval": self._retry_interval,
             "migrate_from": "",
         })
 
@@ -256,6 +269,15 @@ class SiteSignIn(_PluginBase):
             }]
         return []
 
+    @staticmethod
+    def _to_int(value: Any, default: int, minimum: int = 0) -> int:
+        """把配置里的数字文本安全转为整数，非法值回退默认值。"""
+        try:
+            number = int(str(value).strip()) if value is not None and str(value).strip() != "" else default
+        except (TypeError, ValueError):
+            number = default
+        return max(minimum, number)
+
     # ------------------------------------------------------------------ 配置表单
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
@@ -311,6 +333,22 @@ class SiteSignIn(_PluginBase):
                     },
                     {
                         'component': 'VRow',
+                        'content': [
+                            {'component': 'VCol', 'props': {'cols': 12, 'md': 4}, 'content': [{
+                                'component': 'VTextField', 'props': {
+                                    'model': 'retry_count', 'label': '失败当日重试次数',
+                                    'placeholder': '默认 3 次；0 关闭当日自动重试',
+                                    'hint': '签到/登录失败的站点当天自动重试；包含「仅登录·签到未确认」。',
+                                    'persistent-hint': True}}]},
+                            {'component': 'VCol', 'props': {'cols': 12, 'md': 4}, 'content': [{
+                                'component': 'VTextField', 'props': {
+                                    'model': 'retry_interval', 'label': '重试间隔（分钟）',
+                                    'placeholder': '默认 120 分钟',
+                                    'hint': '只安排到当天 23:30 之前，跨日交给下一天正常任务。'}}]},
+                        ],
+                    },
+                    {
+                        'component': 'VRow',
                         'content': [{
                             'component': 'VCol', 'content': [{
                                 'component': 'VTextField', 'props': {
@@ -349,7 +387,7 @@ class SiteSignIn(_PluginBase):
                                     'text': 'Sunny 与高清杜比使用专用签到处理器：Sunny 经会话令牌签到；'
                                             '高清杜比必须用 Cookie 访问 attendance.php，'
                                             '仅填 RSSKEY/API Key 无法签到，会明确提示。'
-                                            '签到未确认但已确认登录的站点记为「仅登录」，不计入签到成功。'}}]}],
+                                            '已确认登录但未确认签到记为「登录成功」与「仅登录·签到未确认」，不计入确认签到。'}}]}],
                     },
                     {
                         'component': 'VRow',
@@ -373,6 +411,8 @@ class SiteSignIn(_PluginBase):
             "login_sites": [self._ALL_SITES],
             "retry_keyword": "",
             "cookiecloud_sync": True,
+            "retry_count": 3,
+            "retry_interval": 120,
             "migrate_from": "",
         }
 
@@ -391,8 +431,8 @@ class SiteSignIn(_PluginBase):
             return ""
         return (urlsplit(str(url) if "//" in str(url) else f"//{url}").hostname or "").rstrip(".").lower()
 
-    def sign_in(self, event: Event = None):
-        """自动签到 + 模拟登录入口。"""
+    def sign_in(self, event: Event = None, auto_retry: bool = False):
+        """自动签到 + 模拟登录入口；auto_retry 为当日失败自动重试。"""
         if event:
             event_data = event.event_data
             if not event_data or event_data.get("action") != "site_signin":
@@ -405,18 +445,19 @@ class SiteSignIn(_PluginBase):
         today = datetime.today()
         signin_results = {}
         if self._sign_sites:
-            signin_results = self.__do(today=today, type_str="签到", do_sites=self._sign_sites, event=event) or {}
+            signin_results = self.__do(today=today, type_str="签到", do_sites=self._sign_sites,
+                                       event=event, auto_retry=auto_retry) or {}
         # 登录站点：勾选则按勾选；未勾选则使用站点管理里的全部站点。
         login_sites = self._login_sites or [self._ALL_SITES]
         self.__do(today=today, type_str="登录", do_sites=login_sites, event=event,
-                  signin_results=signin_results)
+                  signin_results=signin_results, auto_retry=auto_retry)
 
     def _clean_history(self, today: datetime):
         """清除 14 天窗口外的签到/登录历史。"""
         first_day = today.date() - timedelta(days=self._HISTORY_DAYS - 1)
         for data in self.get_data() or []:
             key = data.key
-            if re.fullmatch(r"(?:签到|登录)-\d{4}-\d{2}-\d{2}", key):
+            if re.fullmatch(r"(?:签到|登录|重试)-\d{4}-\d{2}-\d{2}", key):
                 try:
                     day = datetime.strptime(key.split("-", 1)[1], "%Y-%m-%d").date()
                 except ValueError:
@@ -425,7 +466,7 @@ class SiteSignIn(_PluginBase):
                     self.del_data(key=key)
 
     def __do(self, today: datetime, type_str: str, do_sites: list, event: Event = None,
-             signin_results: dict = None) -> dict:
+             signin_results: dict = None, auto_retry: bool = False) -> dict:
         """执行并保存实际结果；登录复用本轮签到验证，通知只列独立执行的站点。"""
         self._clean_history(today)
         today_str = today.strftime('%Y-%m-%d')
@@ -441,8 +482,30 @@ class SiteSignIn(_PluginBase):
             do_sites = all_sites
         selected_site_ids = [site.get("id") for site in do_sites]
 
-        if not today_history or self._clean:
-            logger.info(f"今日 {today_str} 未{type_str}，开始{type_str}已选站点")
+        if auto_retry:
+            if not today_history:
+                logger.info(f"今日 {today_str} 尚无{type_str}记录，跳过自动重试")
+                return {}
+            if not self._retry_count:
+                logger.info(f"已关闭当日自动重试，跳过{type_str}")
+                return {}
+            pending_ids = [site_id for site_id in selected_site_ids
+                           if str(site_id) in results and not (results.get(str(site_id)) or {}).get("success")]
+            do_sites = [site for site in do_sites if site.get("id") in pending_ids]
+            if not do_sites:
+                logger.info(f"今日 {today_str} 没有需要自动重试的{type_str}站点")
+                return {str(site_id): results[str(site_id)] for site_id in selected_site_ids
+                        if str(site_id) in results}
+            attempts_key = f"重试-{today_str}"
+            attempts = self.get_data(key=attempts_key)
+            if not isinstance(attempts, dict):
+                attempts = {}
+            attempts[type_str] = int(attempts.get(type_str) or 0) + 1
+            self.save_data(key=attempts_key, value=attempts)
+            logger.info(f"开始自动重试今日未成功的{type_str}站点（第 {attempts[type_str]}/{self._retry_count} 次）："
+                        f"{'、'.join(str(site.get('name')) for site in do_sites)}")
+        elif not today_history or self._clean:
+            logger.info(f"{today_str} 开始对已选站点执行{type_str}")
             if self._clean:
                 self._clean = False
         else:
@@ -453,7 +516,8 @@ class SiteSignIn(_PluginBase):
                         or not (results.get(str(site.get("id")), {}).get("success")
                                 or results.get(str(site.get("id")), {}).get("logged_in"))]
             if not no_sites:
-                logger.info(f"今日 {today_str} 已{type_str}，无重新{type_str}站点，本次任务结束")
+                logger.info(f"{today_str} 没有需要再次{type_str}的站点，本次跳过")
+                self.__schedule_same_day_retry(today, type_str, selected_site_ids, results)
                 return {str(site_id): results[str(site_id)] for site_id in selected_site_ids
                         if str(site_id) in results}
             do_sites = no_sites
@@ -484,9 +548,12 @@ class SiteSignIn(_PluginBase):
                     continue
                 result = reused[str(site.get("id"))]
                 logged_in = bool(result.get("success") or result.get("logged_in"))
-                status.append(SiteResult(site.get("name"),
-                                         "登录成功（签到任务已确认）" if logged_in else result["message"],
-                                         logged_in, logged_in))
+                status.append(SiteResult(
+                    site.get("name"),
+                    _REUSED_LOGIN if logged_in else result["message"],
+                    logged_in, logged_in,
+                    retry_message=_LEGACY_REUSED_LOGIN if logged_in else "",
+                ))
 
         if not status:
             logger.error(f"站点{type_str}任务失败！")
@@ -525,7 +592,7 @@ class SiteSignIn(_PluginBase):
             if not s.completed:
                 retry_sites.append(site_id)
             if self._retry_keyword and site_id:
-                match = re.search(self._retry_keyword, s[1])
+                match = re.search(self._retry_keyword, s.retry_message or s.message)
                 if match:
                     if site_id not in retry_sites:
                         retry_sites.append(site_id)
@@ -558,8 +625,9 @@ class SiteSignIn(_PluginBase):
             messages = login_success_msg + sign_success_msg + already_sign_msg + failed_msg + retry_msg
             detail = "\n".join([f'【{s[0]}】{s[1]}' for s in messages if s])
             if type_str == "签到":
-                counts = (f"确认签到成功: {sum(s.success for s in notify_status)} \n"
-                          f"仅确认登录: {sum(s.logged_in and not s.success for s in notify_status)} \n")
+                counts = (f"登录成功: {sum(s.logged_in for s in notify_status)} \n"
+                          f"确认签到成功: {sum(s.success for s in notify_status)} \n"
+                          f"仅登录·签到未确认: {sum(s.logged_in and not s.success for s in notify_status)} \n")
             else:
                 counts = f"确认登录成功: {sum(s.success for s in notify_status)} \n"
             counts += f"登录或访问失败: {sum(not s.completed for s in notify_status)} \n"
@@ -584,8 +652,70 @@ class SiteSignIn(_PluginBase):
         if event and notify_rows:
             self.post_message(channel=event.event_data.get("channel"),
                               title=f"站点{type_str}完成！", userid=event.event_data.get("user"))
+        self.__schedule_same_day_retry(today, type_str, selected_site_ids, results)
         self.__update_config()
         return {str(site_id): results[str(site_id)] for site_id in selected_site_ids if str(site_id) in results}
+
+    # ------------------------------------------------------------------ 当日自动重试
+
+    def _schedule_once_job(self, delay_seconds: float) -> bool:
+        """通过宿主调度器安排一次性重试任务，失败时记录日志而不影响主流程。"""
+        try:
+            from app.application.scheduling import add_plugin_once_job
+            return bool(add_plugin_once_job(
+                self.__class__.__name__, _SAME_DAY_RETRY_JOB_ID, self.sign_in,
+                "站点签到失败当日重试", delay_seconds=delay_seconds,
+                func_kwargs={"auto_retry": True},
+            ))
+        except Exception as err:
+            logger.warning(f"注册当日重试任务失败：{err}")
+            return False
+
+    def __schedule_same_day_retry(self, today: datetime, type_str: str,
+                                  selected_site_ids: list, results: dict) -> None:
+        """失败的站点在当日按间隔自动重试，次数用完后停止，跨日交给下一次正常任务。"""
+        pending = [site_id for site_id in selected_site_ids
+                   if str(site_id) in results and not (results.get(str(site_id)) or {}).get("success")]
+        if not pending:
+            return
+        if self._retry_count <= 0 or self._retry_interval <= 0:
+            return
+        today_str = today.strftime('%Y-%m-%d')
+        attempts = self.get_data(key=f"重试-{today_str}")
+        used = int((attempts or {}).get(type_str) or 0) if isinstance(attempts, dict) else 0
+        if used >= self._retry_count:
+            logger.info(f"今日{type_str}失败站点已达当日重试上限（{self._retry_count} 次），"
+                        f"剩余 {len(pending)} 个站点交由下次正常任务")
+            return
+        now = datetime.now()
+        cutoff = now.replace(hour=_SAME_DAY_RETRY_CUTOFF[0], minute=_SAME_DAY_RETRY_CUTOFF[1],
+                             second=0, microsecond=0)
+        next_run = now + timedelta(minutes=self._retry_interval)
+        if next_run > cutoff:
+            logger.info(f"下一次{type_str}重试时间 {next_run.strftime('%H:%M')} 超过当日 "
+                        f"{cutoff.strftime('%H:%M')}，不再安排当日重试")
+            return
+        if self._schedule_once_job(max(1.0, (next_run - now).total_seconds())):
+            logger.info(f"已安排当日{type_str}重试：{len(pending)} 个未成功站点，"
+                        f"{next_run.strftime('%H:%M')} 执行（第 {used + 1}/{self._retry_count} 次）")
+
+    def __restore_same_day_retry(self) -> None:
+        """插件重载或重启后，按今日仍失败的站点恢复尚未到期的当日重试。"""
+        if self._retry_count <= 0 or self._retry_interval <= 0:
+            return
+        today = datetime.now()
+        today_str = today.strftime('%Y-%m-%d')
+        for type_str in ("签到", "登录"):
+            history = self.get_data(key=type_str + "-" + today_str)
+            if not isinstance(history, dict):
+                continue
+            selected_site_ids = history.get("do") or []
+            results = history.get("results") or {}
+            pending = [site_id for site_id in selected_site_ids
+                       if str(site_id) in results and not (results.get(str(site_id)) or {}).get("success")]
+            if not pending:
+                continue
+            self.__schedule_same_day_retry(today, type_str, selected_site_ids, results)
 
     # ------------------------------------------------------------------ 签到 / 登录执行
 
@@ -785,7 +915,7 @@ class SiteSignIn(_PluginBase):
         try:
             state, message = getattr(site_module(), method)(site_info)
         except Exception as err:
-            traceback.print_exc()
+            logger.warning(f"站点【{site_info.get('name')}】专用{action}处理器执行异常：{err}")
             state, message = False, f"{prefix}失败：{str(err)}"
         if not state and self._is_cookie_failure(message):
             refreshed, changed = self._sync_cookiecloud_site(site_info, site_module, force=True)
@@ -796,7 +926,7 @@ class SiteSignIn(_PluginBase):
                 try:
                     state, message = getattr(site_module(), method)(site_info)
                 except Exception as err:
-                    traceback.print_exc()
+                    logger.warning(f"站点【{site_info.get('name')}】重试{action}处理器执行异常：{err}")
                     state, message = False, f"{prefix}失败：{str(err)}"
         return site_info, (state, message)
 
@@ -817,23 +947,23 @@ class SiteSignIn(_PluginBase):
             api_result = self._api_login_result(site_info)
             if api_result is None:
                 result = self.__signin_base(site_info)
+            elif api_result.logged_in:
+                result = SiteResult.login_only(api_result.site_name, "仅验证 API 登录，未执行签到")
             else:
-                result = SiteResult(
-                    api_result.site_name,
-                    "登录成功，签到未确认" if api_result.logged_in else
-                    api_result.message.replace("模拟登录失败", "签到失败", 1),
-                    False, api_result.logged_in,
-                )
+                result = SiteResult(api_result.site_name,
+                                    api_result.message.replace("模拟登录失败", "签到失败", 1),
+                                    False, False)
         if not result.completed and api_result is None and (
                 not getattr(site_module, "signin_is_login", False)
                 or self._api_login_preferred(site_info, site_module, "login")):
+            # 签到入口可能不存在或未包含用户导航，另行确认登录，只保留可识别的诊断原因。
             login_result = self._login_result(site_info, site_module)
             if login_result.success:
-                logger.info(f"{result.site_name} 已确认登录，原签到结果：{result.message}")
-                result = SiteResult(result.site_name, "登录成功，签到未确认", False, True)
+                result = SiteResult.login_only(result.site_name, result.fallback_reason)
+                logger.info(f"{result.site_name} 回退验证：{result.message}")
             else:
                 reason = merge_failure_messages(result.message, login_result.message)
-                result = result._replace(message=f"签到失败，{reason}")
+                result = result._replace(message=f"签到失败，{reason}", fallback_reason="")
         seconds = (datetime.now() - start_time).seconds
         domain = StringUtils.get_url_domain(site_info.get('url'))
         if result.completed:
@@ -852,7 +982,12 @@ class SiteSignIn(_PluginBase):
             message = f"{action}失败：{message}"
         if success and action == "签到" and "登录成功" in message:
             return SiteResult(site_name, f"{message}（未执行签到）", False, True)
-        return SiteResult(site_name, message, success, success)
+        fallback_reason = ""
+        if not success and action == "签到":
+            # 专用处理器的失败原因已是受控文案，回退确认登录后保留为可读诊断。
+            fallback_reason = re.sub(r"\s+", " ", re.sub(
+                r"^签到失败\s*[，,:：]?\s*", "", message)).strip()[:120]
+        return SiteResult(site_name, message, success, success, fallback_reason=fallback_reason)
 
     @staticmethod
     def __signin_base(site_info: CommentedMap) -> SiteResult:
@@ -878,25 +1013,28 @@ class SiteSignIn(_PluginBase):
             else:
                 res = RequestUtils(cookies=site_cookie, ua=ua, proxies=proxies, timeout=timeout).get_res(url=checkin_url)
                 if res is None:
-                    return SiteResult(site, "签到失败，无法打开网站！", False)
+                    return SiteResult(site, "签到失败，无法打开网站！", False, fallback_reason="签到入口无响应")
                 if is_challenge_page(res.text):
-                    return SiteResult(site, "签到失败，站点被Cloudflare防护，请打开站点浏览器仿真", False)
+                    return SiteResult(site, "签到失败，站点被Cloudflare防护，请打开站点浏览器仿真", False,
+                                      fallback_reason="签到页出现验证或拦截提示")
                 if res.status_code != 200:
-                    return SiteResult(site, f"签到失败，状态码：{res.status_code}！", False)
+                    return SiteResult(site, f"签到失败，状态码：{res.status_code}！", False,
+                                      fallback_reason=f"签到入口返回 HTTP {res.status_code}")
                 page_source = res.text
             if not page_source:
-                return SiteResult(site, "签到失败，站点返回空页面", False)
+                return SiteResult(site, "签到失败，站点返回空页面", False, fallback_reason="签到页为空")
             if is_challenge_page(page_source):
-                return SiteResult(site, "签到失败，无法通过Cloudflare！", False)
+                return SiteResult(site, "签到失败，无法通过Cloudflare！", False,
+                                  fallback_reason="签到页出现验证或拦截提示")
             if not has_login_evidence(page_source):
-                return SiteResult(site, "签到失败，未识别到登录状态", False)
+                return SiteResult(site, "签到失败，未识别到登录状态", False,
+                                  fallback_reason="签到页未识别到登录状态")
             if has_signin_evidence(page_source):
                 return SiteResult(site, "签到成功", True, True)
             return SiteResult(site, "登录成功，签到未确认", False, True)
         except Exception as e:
-            logger.warn("%s 签到失败：%s" % (site, str(e)))
-            traceback.print_exc()
-            return SiteResult(site, f"签到失败：{str(e)}！", False)
+            logger.warning(f"{site} 签到请求或解析异常：{e}")
+            return SiteResult(site, f"签到失败：{str(e)}！", False, fallback_reason="签到请求或解析异常")
 
     def login_site(self, site_info: CommentedMap) -> SiteResult:
         site_info = self._with_site_ua(site_info)
@@ -1040,6 +1178,8 @@ class SiteSignIn(_PluginBase):
                         if isinstance(record, dict):
                             record["date"] = day_str
                             record["day_obj"] = day
+                            if record.get("status") == _LEGACY_REUSED_LOGIN:
+                                record["status"] = _REUSED_LOGIN
                             if record.get("site_id") is not None:
                                 record["site"] = self._get_site_display_name(record["site_id"], sites_info) or record.get("site")
                             if not record.get("type") and "登录" not in record.get("status", ""):
@@ -1114,6 +1254,8 @@ class SiteSignIn(_PluginBase):
                     result = (login_history.get("results") or {}).get(str(site_id))
                     if result:
                         status_text = result.get("message") or "登录结果未确认"
+                        if status_text == _LEGACY_REUSED_LOGIN:
+                            status_text = _REUSED_LOGIN
                     elif any(record.get("site") == site_name and record.get("date") == day_str
                              for record in all_data["login"]):
                         continue
