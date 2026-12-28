@@ -68,7 +68,7 @@ class SiteSignIn(_PluginBase):
     plugin_name = "站点签到优化"
     plugin_desc = "Sunny / 高清杜比签到优化，解决签到失败与未确认。"
     plugin_icon = "signin.png"
-    plugin_version = "1.2.2"
+    plugin_version = "1.2.3"
     plugin_author = "Shawson"
     author_url = "https://github.com/ShawsFOR/MoviePilot"
     plugin_config_prefix = "sitesignin_"
@@ -233,6 +233,12 @@ class SiteSignIn(_PluginBase):
             "methods": ["GET"],
             "summary": "站点签到",
             "description": "使用站点域名签到站点",
+        }, {
+            "path": "/retry_site",
+            "endpoint": self.retry_site,
+            "methods": ["GET"],
+            "summary": "重试单个站点",
+            "description": "详情页点击今日异常图标后，立即重试该站点的签到或登录",
         }]
 
     def get_notification_types(self) -> List[Any]:
@@ -742,6 +748,92 @@ class SiteSignIn(_PluginBase):
             success=result.success,
             message=f"站点【{result.site_name}】{result.message}",
             data={"signin_success": result.success, "login_success": result.logged_in},
+        )
+
+    def _find_site_for_retry(self, site_id: Any) -> Optional[CommentedMap]:
+        """按站点 ID 查找内置站点或已启用自定义站点，供详情页单个重试使用。"""
+        target = str(site_id)
+        if not target:
+            return None
+        candidates = [site for site in SitesHelper().get_indexers() if not site.get("public")]
+        candidates += self.__custom_sites()
+        for site in candidates:
+            if str(site.get("id")) == target:
+                return site
+        return None
+
+    def _save_single_result(self, site: dict, action: str, result: SiteResult) -> None:
+        """把详情页手动重试的结果写回当日明细与签到/登录历史，刷新页面即可看到新状态。"""
+        now = datetime.now()
+        today_str = now.strftime('%Y-%m-%d')
+        label = f"{now.month}月{now.day}日"
+        site_id = site.get("id")
+
+        detail = self.get_data(label)
+        if detail and not isinstance(detail, list):
+            detail = [detail]
+        detail = list(detail or [])
+        detail.append({
+            "site": result.site_name or site.get("name"),
+            "status": result.message,
+            "site_id": site_id,
+            "type": action,
+            "success": result.success,
+            "logged_in": result.logged_in,
+        })
+        self.save_data(label, detail)
+
+        history_key = action + "-" + today_str
+        history = self.get_data(key=history_key)
+        if not isinstance(history, dict):
+            history = {}
+        done = list(history.get("do") or [])
+        if site_id not in done:
+            done.append(site_id)
+        results = dict(history.get("results") or {})
+        results[str(site_id)] = {
+            "success": result.success,
+            "message": result.message,
+            "logged_in": result.logged_in,
+        }
+        retry = [item for item in (history.get("retry") or []) if item != site_id]
+        if not self._retry_keyword:
+            retry = list(done)
+        else:
+            needs_retry = not result.completed
+            if not needs_retry:
+                needs_retry = bool(re.search(
+                    self._retry_keyword, result.retry_message or result.message or ""))
+            if needs_retry and site_id not in retry:
+                retry.append(site_id)
+        self.save_data(key=history_key, value={"do": done, "retry": retry, "results": results})
+
+    def retry_site(self, site_id: str = "", action: str = "签到", apikey: str = "") -> schemas.Response:
+        """详情页点击今日异常图标后，立即重试该站点的签到或登录。"""
+        if apikey != settings.API_TOKEN:
+            return schemas.Response(success=False, message="API密钥错误")
+        site = self._find_site_for_retry(site_id)
+        if not site:
+            return schemas.Response(success=False, message=f"站点【{site_id}】不存在")
+        action = "登录" if str(action or "").strip() == "登录" else "签到"
+        site_name = site.get("name") or str(site_id)
+        logger.info(f"收到手动重试请求：站点【{site_name}】{action}")
+        try:
+            result = self.login_site(site) if action == "登录" else self.signin_site(site)
+        except Exception as err:
+            traceback.print_exc()
+            logger.error(f"手动重试站点【{site_name}】{action}异常：{err}")
+            result = self._site_result(site_name, False, f"{action}失败：{str(err)}", action)
+        try:
+            self._save_single_result(site=site, action=action, result=result)
+        except Exception as err:
+            logger.error(f"保存手动重试结果失败：站点【{site_name}】{action}：{err}")
+        logger.info(f"手动重试完成：站点【{site_name}】{action} -> {result.message}")
+        return schemas.Response(
+            success=bool(result.success),
+            message=f"站点【{site_name}】{result.message}",
+            data={"site_id": site.get("id"), "action": action,
+                  "success": bool(result.success), "logged_in": bool(result.logged_in)},
         )
 
     @staticmethod
@@ -1506,6 +1598,23 @@ class SiteSignIn(_PluginBase):
                     background: rgba(var(--v-theme-on-surface), .14);
                     border-color: rgba(var(--v-theme-on-surface), .22);
                 }
+                .autosignin-dot--actionable {
+                    cursor: pointer;
+                    user-select: none;
+                    transition: transform .15s ease, filter .15s ease, box-shadow .15s ease;
+                }
+                .autosignin-dot--actionable:hover {
+                    transform: scale(1.14);
+                    filter: brightness(1.08);
+                    box-shadow: 0 0 0 2px rgba(var(--v-theme-on-surface), .12);
+                }
+                .autosignin-dot--actionable:active {
+                    transform: scale(.94);
+                }
+                .autosignin-dot--actionable:focus-visible {
+                    outline: 2px solid rgb(var(--v-theme-primary));
+                    outline-offset: 2px;
+                }
                 @media (max-width: 720px) {
                     .autosignin-page {
                         gap: 10px;
@@ -1554,14 +1663,16 @@ class SiteSignIn(_PluginBase):
                         icon="mdi-calendar-check",
                         site_data=signin_site_data,
                         display_dates=display_dates,
-                        empty_text="暂无签到数据"
+                        empty_text="暂无签到数据",
+                        action="签到"
                     ),
                     self._build_status_section(
                         title="登录状态",
                         icon="mdi-login-variant",
                         site_data=login_site_data,
                         display_dates=display_dates,
-                        empty_text="暂无登录数据"
+                        empty_text="暂无登录数据",
+                        action="登录"
                     )
                 ]
             }
@@ -1820,7 +1931,8 @@ class SiteSignIn(_PluginBase):
         }
 
     @classmethod
-    def _build_status_section(cls, title: str, icon: str, site_data: dict, display_dates: list, empty_text: str) -> dict:
+    def _build_status_section(cls, title: str, icon: str, site_data: dict, display_dates: list,
+                              empty_text: str, action: str = "签到") -> dict:
         """
         构建签到或登录状态区块，使用按站点排列的紧凑矩阵展示最近状态。
         """
@@ -1868,13 +1980,15 @@ class SiteSignIn(_PluginBase):
                 cls._build_status_table(
                     site_data=site_data,
                     display_dates=display_dates,
-                    empty_text=empty_text
+                    empty_text=empty_text,
+                    action=action
                 )
             ]
         }
 
     @classmethod
-    def _build_status_table(cls, site_data: dict, display_dates: list, empty_text: str) -> dict:
+    def _build_status_table(cls, site_data: dict, display_dates: list, empty_text: str,
+                            action: str = "签到") -> dict:
         """
         构建按站点和日期交叉展示的状态表格。
         """
@@ -1919,9 +2033,12 @@ class SiteSignIn(_PluginBase):
             site_data.items(),
             key=lambda item: cls._site_sort_key(site_name=item[0], records=item[1], display_dates=display_dates)
         )
+        today_label = cls._date_label(day=display_dates[0]) if display_dates else ""
         table_rows = []
         for site_name, records in sorted_sites:
-            table_rows.append(cls._build_status_row(site_name=site_name, records=records, display_dates=display_dates))
+            table_rows.append(cls._build_status_row(
+                site_name=site_name, records=records, display_dates=display_dates,
+                action=action, today_label=today_label))
 
         return {
             'component': 'div',
@@ -1968,11 +2085,13 @@ class SiteSignIn(_PluginBase):
         return status_meta.get("sort", 2), -latest_day.toordinal(), site_name
 
     @classmethod
-    def _build_status_row(cls, site_name: str, records: list, display_dates: list) -> dict:
+    def _build_status_row(cls, site_name: str, records: list, display_dates: list,
+                          action: str = "签到", today_label: str = None) -> dict:
         """
         构建单个站点在状态矩阵中的一行。
         """
-        today_label = cls._date_label(day=display_dates[0]) if display_dates else ""
+        if today_label is None:
+            today_label = cls._date_label(day=display_dates[0]) if display_dates else ""
         today_record = cls._latest_record(records=records, date_label=today_label)
         today_status = today_record.get("status", "") if today_record else ""
         today_meta = cls._status_meta(today_status)
@@ -2025,7 +2144,13 @@ class SiteSignIn(_PluginBase):
                     'class': 'autosignin-dot-cell'
                 },
                 'content': [
-                    cls._build_status_dot(record=record, date_label=date_label)
+                    cls._build_status_dot(
+                        record=record,
+                        date_label=date_label,
+                        action=action,
+                        is_today=date_label == today_label,
+                        site_name=site_name
+                    )
                 ]
             })
         return {
@@ -2034,18 +2159,32 @@ class SiteSignIn(_PluginBase):
         }
 
     @classmethod
-    def _build_status_dot(cls, record: dict, date_label: str) -> dict:
+    def _build_status_dot(cls, record: dict, date_label: str, action: str = "签到",
+                          is_today: bool = False, site_name: str = "") -> dict:
         """
-        构建矩阵中单日状态的图标点。
+        构建矩阵中单日状态的图标点；今日未成功的图标可点击立即重试该站点。
         """
         status_text = record.get("status", "") if record else ""
         status_meta = cls._status_meta(status_text)
-        return {
+        level = status_meta.get("level")
+        actionable = bool(
+            is_today and record and record.get("site_id") is not None
+            and level in ("warning", "error")
+        )
+        prefix = f"{site_name} " if site_name else ""
+        title = f"{prefix}{date_label} {status_meta.get('label')}"
+        props = {
+            'class': f"autosignin-dot autosignin-dot--{level}"
+                     + (" autosignin-dot--actionable" if actionable else ""),
+            'title': f"{title}（点击重试{action}）" if actionable else title
+        }
+        if actionable:
+            props['role'] = 'button'
+            props['tabindex'] = 0
+            props['aria-label'] = f"重试{action}：{title}"
+        dot = {
             'component': 'span',
-            'props': {
-                'class': f"autosignin-dot autosignin-dot--{status_meta.get('level')}",
-                'title': f"{date_label} {status_meta.get('label')}"
-            },
+            'props': props,
             'content': [
                 {
                     'component': 'VIcon',
@@ -2056,3 +2195,16 @@ class SiteSignIn(_PluginBase):
                 }
             ]
         }
+        if actionable:
+            dot['events'] = {
+                'click': {
+                    'api': 'plugin/SiteSignIn/retry_site',
+                    'method': 'get',
+                    'params': {
+                        'site_id': record.get("site_id"),
+                        'action': action,
+                        'apikey': settings.API_TOKEN,
+                    }
+                }
+            }
+        return dot
