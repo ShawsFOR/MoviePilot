@@ -20,6 +20,7 @@ from typing import Optional, Tuple
 
 import chardet
 import requests
+from lxml import etree
 from ruamel.yaml import CommentedMap
 
 from app.adapters.network.browser import PlaywrightHelper
@@ -49,8 +50,11 @@ class HDDolby(_ISiteSigninHandler):
     _retry_pause = 2
 
     # 明确的当天完成文案（NexusPHP 衍生站点常见写法）
+    # 实测成功页（2026-12-29）：标题「签到成功」+ 正文
+    # 「这是您的第 875 次签到，已连续签到 2 天，本次签到获得 300 个鲸币。」
     _success_texts = (
         "签到成功", "此次签到您获得", "本次签到您获得", "签到已得",
+        r"这是您的第\s*\d+\s*次签到", r"本次签到获得\s*\d+\s*个?鲸币",
         "今日已签到", "今天已签到", "您今天已经签到", "你今天已经签到",
         "您今日已经签到", "你今日已经签到", "已经签到", "已签到", "已经打卡",
     )
@@ -110,9 +114,11 @@ class HDDolby(_ISiteSigninHandler):
             if verified:
                 return True, message
             if has_login_evidence(retry_page):
+                logger.info(f"高清杜比 签到页未命中完成文案：{self._page_summary(retry_page)}")
                 return False, "签到失败，已确认登录但签到页未返回明确的签到结果"
 
         # 未确认登录时，框架会回退首页/API 确认登录，记为「登录成功，签到未确认」。
+        logger.info(f"高清杜比 签到页未命中完成文案：{self._page_summary(retry_page or page)}")
         return False, f"签到失败，签到页未返回明确的签到结果{self._reason_suffix()}"
 
     def login(self, site_info: CommentedMap) -> Tuple[bool, str]:
@@ -179,6 +185,19 @@ class HDDolby(_ISiteSigninHandler):
         except (TypeError, ValueError):
             configured = 0
         return max(configured, cls._min_timeout)
+
+    @staticmethod
+    def _page_summary(page: str, limit: int = 160) -> str:
+        """未确认时记录签到页标题与正文摘要，便于核对站点实际返回了什么页面。"""
+        try:
+            document = etree.HTML(page or "")
+            if document is None:
+                return "标题=-；正文=-"
+            title = re.sub(r"\s+", " ", " ".join(document.xpath("//title//text()"))).strip()
+            text = re.sub(r"\s+", " ", " ".join(document.itertext())).strip()
+        except Exception:
+            title, text = "", ""
+        return f"标题={title or '-'}；正文={(text[:limit] or '-')}"
 
     # ------------------------------------------------------------------ 判定
 

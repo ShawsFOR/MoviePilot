@@ -124,6 +124,24 @@ def test_hddolby():
         check("未确认时回读一次", RU.return_value.get_res.call_count == 2,
               str(RU.return_value.get_res.call_count))
 
+    # 实测成功页（2026-12-29）：标题「签到成功」+ 「这是您的第 N 次签到，已连续签到 N 天，本次签到获得 N 个鲸币」
+    page_real = ('<html><head><title>签到</title></head><body><a href="logout.php">退出</a>'
+                 '<table><tr><td><b>签到成功</b></td></tr>'
+                 '<tr><td>这是您的第 875 次签到，已连续签到 2 天，本次签到获得 300 个鲸币。</td></tr>'
+                 '</table></body></html>')
+    with patch("app.plugins.sitesignin.sites.hddolby.RequestUtils") as RU:
+        RU.return_value.get_res.return_value = Resp(text=page_real)
+        ok, msg = h.signin(site())
+        check("实测成功页判签到成功", ok and "签到成功" in msg, msg)
+
+    # 只有正文奖励句、没有「签到成功」标题也能确认
+    page_real2 = ('<html><body><a href="logout.php">退出</a>'
+                  '<div>这是您的第 875 次签到，已连续签到 2 天，本次签到获得 300 个鲸币。</div></body></html>')
+    with patch("app.plugins.sitesignin.sites.hddolby.RequestUtils") as RU:
+        RU.return_value.get_res.return_value = Resp(text=page_real2)
+        ok, msg = h.signin(site())
+        check("第N次签到奖励句判成功", ok and "签到成功" in msg, msg)
+
 
 # ---------------------------------------------------------------- Sunny
 

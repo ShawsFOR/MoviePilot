@@ -136,6 +136,10 @@ def test_hddolby_two_step():
                 '<button type="submit">验证</button></form></body></html>')
     check("真实验证码页识别为两步验证", hddolby_mod.HDDolby()._has_two_step(otp_page) is True)
 
+    summary = hddolby_mod.HDDolby._page_summary(
+        "<html><head><title>签到</title></head><body><p>今日尚未签到</p></body></html>")
+    check("未确认诊断摘要含标题与正文", "标题=签到" in summary and "今日尚未签到" in summary)
+
 
 if __name__ == "__main__":
     test_hdarea()
