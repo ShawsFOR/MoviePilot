@@ -259,12 +259,39 @@ def test_form_default():
     check("表单提示包含 Sunny / 高清杜比", "Sunny" in text and "高清杜比" in text)
 
 
+def test_retry_after_two_step():
+    print("\n[站点要求两步验证时强制换新 Cookie 重试]")
+    reset_oper()
+    p = plugin()
+    Fake, calls = fake_cookiecloud([
+        ({"uhddolby.com": "old=1"}, ""),      # 首次：与本地一致，不更新
+        ({"uhddolby.com": "fresh=2"}, ""),    # 两步验证后强制重新拉取：已有新 Cookie
+    ])
+    seen = []
+
+    def fake_signin(self, info):
+        cookie = info.get("cookie")
+        seen.append(cookie)
+        if cookie == "fresh=2":
+            return True, "签到成功"
+        return False, "签到失败，站点要求两步验证，请先在网页完成两步验证后更新 Cookie"
+
+    s = site("https://www.uhddolby.com/", name="高清杜比", cookie="old=1")
+    with patch("app.plugins.sitesignin.CookieCloudHelper", Fake), \
+            patch.object(HDDolby, "signin", fake_signin):
+        result = p.signin_site(s)
+    check("两步验证后换新 Cookie 重试", seen == ["old=1", "fresh=2"], str(seen))
+    check("重试成功", result.success and "签到成功" in result.message, result.message)
+    check("新 Cookie 已写回", SiteOper.updated.get("uhddolby.com") == "fresh=2", str(SiteOper.updated))
+
+
 if __name__ == "__main__":
     test_flags()
     test_sunny_sync_before_signin()
     test_hddolby_domain_matching()
     test_same_cookie_no_write()
     test_retry_after_cookie_failure()
+    test_retry_after_two_step()
     test_cache_shared_between_sites()
     test_disabled_and_unavailable()
     test_login_path_retry()

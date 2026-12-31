@@ -25,7 +25,8 @@ from ruamel.yaml import CommentedMap
 
 from app.adapters.network.browser import PlaywrightHelper
 from app.plugins.sitesignin.result import (has_login_evidence, has_login_form,
-                                           has_signin_evidence, is_challenge_page)
+                                           has_signin_evidence, is_challenge_page,
+                                           visible_html)
 from app.plugins.sitesignin.sites import _ISiteSigninHandler, match_site_domain
 from app.sdk.config import settings
 from app.sdk.logging import logger
@@ -114,11 +115,11 @@ class HDDolby(_ISiteSigninHandler):
             if verified:
                 return True, message
             if has_login_evidence(retry_page):
-                logger.info(f"高清杜比 签到页未命中完成文案：{self._page_summary(retry_page)}")
+                self._log_unconfirmed(retry_page, site_info, url)
                 return False, "签到失败，已确认登录但签到页未返回明确的签到结果"
 
         # 未确认登录时，框架会回退首页/API 确认登录，记为「登录成功，签到未确认」。
-        logger.info(f"高清杜比 签到页未命中完成文案：{self._page_summary(retry_page or page)}")
+        self._log_unconfirmed(retry_page or page, site_info, url)
         return False, f"签到失败，签到页未返回明确的签到结果{self._reason_suffix()}"
 
     def login(self, site_info: CommentedMap) -> Tuple[bool, str]:
@@ -187,17 +188,68 @@ class HDDolby(_ISiteSigninHandler):
         return max(configured, cls._min_timeout)
 
     @staticmethod
-    def _page_summary(page: str, limit: int = 160) -> str:
-        """未确认时记录签到页标题与正文摘要，便于核对站点实际返回了什么页面。"""
+    def _page_summary(page: str, limit: int = 200) -> str:
+        """未确认时记录签到页标题与可见正文，便于核对站点实际返回了什么页面。"""
         try:
             document = etree.HTML(page or "")
-            if document is None:
-                return "标题=-；正文=-"
-            title = re.sub(r"\s+", " ", " ".join(document.xpath("//title//text()"))).strip()
-            text = re.sub(r"\s+", " ", " ".join(document.itertext())).strip()
+            title = re.sub(r"\s+", " ", " ".join(document.xpath("//title//text()"))).strip() \
+                if document is not None else ""
         except Exception:
-            title, text = "", ""
+            title = ""
+        try:
+            # 先移除 head/style/script 等不可见节点，避免正文被 CSS 占满。
+            visible = etree.HTML(visible_html(page or ""))
+            text = re.sub(r"\s+", " ", " ".join(visible.itertext())).strip() \
+                if visible is not None else ""
+        except Exception:
+            text = ""
         return f"标题={title or '-'}；正文={(text[:limit] or '-')}"
+
+    @staticmethod
+    def _page_structure(page: str, limit: int = 240) -> str:
+        """提取表单、签到链接与相关脚本，判断签到页是否需要提交表单或依赖 JS 自动签到。"""
+        try:
+            document = etree.HTML(page or "")
+        except Exception:
+            document = None
+        if document is None:
+            return "-"
+        parts = []
+        for form in document.xpath("//form")[:3]:
+            action = re.sub(r"\s+", "", form.get("action") or form.get("data-url") or "")[:80]
+            method = (form.get("method") or "get").lower()
+            fields = []
+            for field in form.xpath(".//input | .//button | .//select")[:8]:
+                name = field.get("name") or ""
+                kind = (field.get("type") or field.tag or "").lower()
+                label = re.sub(r"\s+", "", field.get("value") or "".join(field.itertext()))[:12]
+                fields.append(f"{kind}:{name}:{label}")
+            parts.append(f"form({method} {action})[{','.join(fields)}]")
+        links = []
+        for node in document.xpath("//a[@href] | //button"):
+            href = re.sub(r"\s+", "", node.get("href") or node.get("onclick") or "")
+            label = re.sub(r"\s+", "", "".join(node.itertext()))[:12]
+            if label and re.search(r"attend|checkin|check-in|签到|簽到", f"{href} {label}", re.I):
+                links.append(f"{label}->{href[:60]}")
+        if links:
+            parts.append("签到链接[" + ",".join(links[:5]) + "]")
+        scripts = []
+        for script in document.xpath("//script"):
+            code = re.sub(r"\s+", " ", "".join(script.itertext()))
+            if re.search(r"attend|checkin|check-in", code, re.I):
+                snippet = re.search(r".{0,40}(?:attend|checkin|check-in).{0,60}", code, re.I)
+                scripts.append(snippet.group(0) if snippet else code[:80])
+        if scripts:
+            parts.append("相关脚本[" + " | ".join(scripts[:3]) + "]")
+        return ("；".join(parts))[:limit] if parts else "未发现签到表单/链接/脚本"
+
+    @classmethod
+    def _log_unconfirmed(cls, page: str, site_info: CommentedMap, url: str) -> None:
+        """未确认时输出可读诊断，包含实际请求地址、UA 与页面结构。"""
+        ua = str(site_info.get("ua") or "").strip() or "默认(未配置)"
+        logger.info(f"高清杜比 签到页未命中完成文案：{cls._page_summary(page)}；"
+                    f"地址={url}；UA={ua}；render={bool(site_info.get('render'))}")
+        logger.info(f"高清杜比 签到页结构：{cls._page_structure(page)}")
 
     # ------------------------------------------------------------------ 判定
 

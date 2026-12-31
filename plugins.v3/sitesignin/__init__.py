@@ -68,7 +68,7 @@ class SiteSignIn(_PluginBase):
     plugin_name = "站点签到优化"
     plugin_desc = "Sunny / 高清杜比签到优化，解决签到失败与未确认。"
     plugin_icon = "signin.png"
-    plugin_version = "1.2.4"
+    plugin_version = "1.2.5"
     plugin_author = "Shawson"
     author_url = "https://github.com/ShawsFOR/MoviePilot"
     plugin_config_prefix = "sitesignin_"
@@ -863,6 +863,8 @@ class SiteSignIn(_PluginBase):
     _COOKIE_FAILURE_HINTS = (
         "Cookie 已失效", "Cookie已失效", "Cookie失效",
         "会话令牌已失效", "无法用Cookie获取会话令牌",
+        # 站点以两步验证拦截本次 Cookie（如新设备未信任），强制重拉 CookieCloud 看是否已有新 Cookie
+        "两步验证", "两步认证", "二次验证",
     )
 
     @staticmethod

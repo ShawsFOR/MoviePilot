@@ -25,14 +25,14 @@ PASS = 0
 FAIL = 0
 
 
-def check(name, cond):
+def check(name, cond, detail=""):
     global PASS, FAIL
     if cond:
         PASS += 1
         print(f"  PASS  {name}")
     else:
         FAIL += 1
-        print(f"  FAIL  {name}")
+        print(f"  FAIL  {name}  {detail}")
 
 
 class FakeResp:
@@ -139,6 +139,22 @@ def test_hddolby_two_step():
     summary = hddolby_mod.HDDolby._page_summary(
         "<html><head><title>签到</title></head><body><p>今日尚未签到</p></body></html>")
     check("未确认诊断摘要含标题与正文", "标题=签到" in summary and "今日尚未签到" in summary)
+
+    css_page = ("<html><head><title>签到</title><style>span.tags{color:#fff}</style></head>"
+                "<body><div class='notice'>您今天还没有签到</div></body></html>")
+    css_summary = hddolby_mod.HDDolby._page_summary(css_page)
+    check("诊断正文不含样式脚本",
+          "span.tags" not in css_summary and "您今天还没有签到" in css_summary, css_summary)
+
+    form_page = ('<html><body><form action="attendance.php?action=attend" method="post">'
+                 '<input type="hidden" name="action" value="attend">'
+                 '<input type="submit" name="submit" value="签到"></form>'
+                 '<script>document.forms[0].action="attendance.php";document.forms[0].submit();</script>'
+                 '</body></html>')
+    structure = hddolby_mod.HDDolby._page_structure(form_page)
+    check("结构诊断含签到表单", "form(post attendance.php?action=attend)" in structure
+          and "submit:submit:签到" in structure, structure)
+    check("结构诊断含相关脚本", "相关脚本[" in structure, structure)
 
 
 if __name__ == "__main__":
