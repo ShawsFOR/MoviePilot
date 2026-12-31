@@ -132,13 +132,35 @@ class HDDolby(_ISiteSigninHandler):
 
     # ------------------------------------------------------------------ 请求
 
+    # 站点按「设备指纹」判定两步验证，MP 默认的 MoviePilot/xxx 脚本 UA 会被当成陌生设备，
+    # 访问 attendance.php 时通过 JS 跳转到 take2fa.php；使用常见浏览器 UA 才与网页登录态一致。
+    _browser_ua = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/131.0.0.0 Safari/537.36")
+
+    @classmethod
+    def _request_ua(cls, site_info: CommentedMap) -> str:
+        """默认脚本 UA（MoviePilot/xxx）统一换成浏览器 UA；站点管理里显式配置的浏览器 UA 保留。"""
+        ua = str(site_info.get("ua") or "").strip()
+        lowered = ua.lower()
+        if not ua or lowered.startswith("moviepilot") or "/moviepilot" in lowered:
+            return cls._browser_ua
+        return ua
+
     def _fetch(self, url: str, site_info: CommentedMap) -> Tuple[str, Optional[int], Optional[str]]:
         """读取签到页：返回 (页面, HTTP 状态, 致命错误)。网络异常时重试一次。"""
-        ua = str(site_info.get("ua") or "").strip()
+        ua = self._request_ua(site_info)
         render = bool(site_info.get("render"))
         proxies = settings.PROXY if site_info.get("proxy") else None
         proxy_server = settings.PROXY_SERVER if site_info.get("proxy") else None
         timeout = self._timeout(site_info)
+        base = str(site_info.get("url") or "").strip().rstrip("/")
+        headers = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        }
+        if base:
+            headers["Referer"] = f"{base}/"
 
         for attempt in range(1, self._read_attempts + 1):
             response = None
@@ -149,7 +171,7 @@ class HDDolby(_ISiteSigninHandler):
                         proxies=proxy_server, timeout=timeout,
                     ) or ""
                     return page, 200 if page else None, None
-                response = RequestUtils(cookies=site_info.get("cookie"), ua=ua,
+                response = RequestUtils(cookies=site_info.get("cookie"), ua=ua, headers=headers,
                                         proxies=proxies, timeout=timeout).get_res(url=url)
                 if response is None:
                     raise RuntimeError("无法访问签到页")
@@ -246,9 +268,8 @@ class HDDolby(_ISiteSigninHandler):
     @classmethod
     def _log_unconfirmed(cls, page: str, site_info: CommentedMap, url: str) -> None:
         """未确认时输出可读诊断，包含实际请求地址、UA 与页面结构。"""
-        ua = str(site_info.get("ua") or "").strip() or "默认(未配置)"
         logger.info(f"高清杜比 签到页未命中完成文案：{cls._page_summary(page)}；"
-                    f"地址={url}；UA={ua}；render={bool(site_info.get('render'))}")
+                    f"地址={url}；UA={cls._request_ua(site_info)}；render={bool(site_info.get('render'))}")
         logger.info(f"高清杜比 签到页结构：{cls._page_structure(page)}")
 
     # ------------------------------------------------------------------ 判定
@@ -272,6 +293,11 @@ class HDDolby(_ISiteSigninHandler):
         lowered = page.lower()
         if not any(hint in lowered for hint in self._twostep_hints):
             return False
+        # 站点在正常页面里用 JS 跳转 take2fa.php（无验证码输入框的跳转页）也是两步验证拦截
+        if "take2fa.php" in lowered or re.search(
+            r"location\.href\s*=\s*[\"'][^\"']*(?:take2fa|2fa|twofa|two_step|two-step)", lowered
+        ):
+            return True
         if re.search(
             r"<input[^>]*(?:name|id)\s*=\s*[\"'][^\"']*(?:code|otp|totp|2fa|verify|token)[^\"']*[\"']",
             lowered,

@@ -156,6 +156,24 @@ def test_hddolby_two_step():
           and "submit:submit:签到" in structure, structure)
     check("结构诊断含相关脚本", "相关脚本[" in structure, structure)
 
+    jump_page = ('<html><body>欢迎回来, shawson ( UID: 41720 ) [ 退出 ]'
+                 '<script>location.href = "take2fa.php?returnto=%2Fattendance.php";</script>'
+                 '</body></html>')
+    check("JS 跳转 take2fa 识别为两步验证", hddolby_mod.HDDolby()._has_two_step(jump_page) is True)
+    with patch.object(hddolby_mod.HDDolby, "_fetch", return_value=(jump_page, 200, None)):
+        ok, msg = hddolby_mod.HDDolby().signin(CommentedMap(
+            url="https://www.uhddolby.com/", name="高清杜比", cookie="c=1",
+            ua="MoviePilot/3.4.2 (Linux 6.5.11-8-pve; x86_64)", proxy=False, render=False, timeout=15))
+    check("JS 跳转 take2fa 报两步验证", ok is False and "两步验证" in msg and "未确认" not in msg, msg)
+
+    check("MP 默认 UA 换成浏览器 UA",
+          hddolby_mod.HDDolby._request_ua(CommentedMap(ua="MoviePilot/3.4.2 (Linux 6.5.11-8-pve; x86_64)"))
+          .startswith("Mozilla/5.0"), hddolby_mod.HDDolby._request_ua(CommentedMap(ua="MoviePilot/3.4.2")))
+    check("空 UA 用浏览器 UA",
+          hddolby_mod.HDDolby._request_ua(CommentedMap(ua="")) == hddolby_mod.HDDolby._browser_ua)
+    check("站点自定义浏览器 UA 保留",
+          hddolby_mod.HDDolby._request_ua(CommentedMap(ua="Mozilla/5.0 Custom")) == "Mozilla/5.0 Custom")
+
 
 if __name__ == "__main__":
     test_hdarea()

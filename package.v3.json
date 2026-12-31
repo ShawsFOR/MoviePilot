@@ -3,7 +3,7 @@
     "name": "站点签到优化",
     "description": "Sunny / 高清杜比签到优化，解决签到失败与未确认问题。仅处理勾选站点，Sunny 走专用 API 签到、高清杜比走 Cookie 网页签到，区分「签到成功」与「仅登录未签到」。",
     "labels": "站点",
-    "version": "1.2.5",
+    "version": "1.2.6",
     "icon": "https://raw.githubusercontent.com/ShawsFOR/MoviePilot/main/icons/signin.png",
     "author": "Shawson",
     "author_url": "https://github.com/ShawsFOR/MoviePilot",
@@ -11,6 +11,7 @@
     "system_version": ">=3.3.6",
     "release": true,
     "history": {
+      "v1.2.6": "修复高清杜比被误报「登录成功，签到未确认」：站点把 MP 默认脚本 UA（MoviePilot/xxx）当作陌生设备，访问 attendance.php 时用 JS 跳转 take2fa.php 要求两步验证；高清杜比请求改用浏览器 UA（站点管理显式配置的浏览器 UA 优先保留），并补充 Referer / Accept / Accept-Language 请求头；识别 JS 跳转 take2fa.php 的两步验证页并给出准确提示。",
       "v1.2.5": "高清杜比未确认诊断日志改为可读正文（剔除样式/脚本，不再被 CSS 占满），并附签到页表单/签到链接/相关脚本结构及实际请求地址与 UA，便于定位「登录成功但签到页无完成文案」；站点要求两步验证时也强制重拉一次 CookieCloud，若已有新 Cookie 立即换新重试。",
       "v1.2.4": "高清杜比签到判定补充实测成功页文案（「这是您的第 N 次签到」「本次签到获得 N 个鲸币」）；签到未命中完成文案时在插件日志记录签到页标题与正文摘要，便于确认站点实际返回页面。",
       "v1.2.3": "详情页支持单个站点手动重试：在今日列点击未成功（失败 / 仅登录·签到未确认）的图标，即可只重发该站点对应的签到或登录，结果立即写回当日数据并刷新页面显示。",
